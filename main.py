@@ -819,7 +819,14 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 </div>
 <div class="content" id="embeddingView" style="display:none">
  <div class="heading"><div><h1>Embedding 模型评测</h1><div class="sub">覆盖语义相似度、Top-K 语义检索和批量性能测试，不再局限于两段文本比较。</div></div><button class="btn secondary" onclick="switchView('assets')">返回模型资产库</button></div>
- <section class="panel"><div class="panel-head"><div class="panel-title">评测配置</div><span class="pill blue">EMBEDDING BENCHMARK</span></div>
+ <section class="panel" id="quickSimilarityPanel"><div class="panel-head"><div class="panel-title">快速相似度比较</div><span class="pill">QUICK COMPARE</span></div>
+  <div class="sub" style="margin-bottom:14px">输入两段文本，快速查看语义接近程度。该功能保留原有的双文本比较方式，与下方综合评测相互独立。</div>
+  <div class="test-config"><div><label>文本 A</label><textarea id="quickSimilarityTextA" style="width:100%;min-height:110px;resize:vertical;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit" placeholder="输入第一段文本">人工智能正在改变人们的生活方式。</textarea></div><div><label>文本 B</label><textarea id="quickSimilarityTextB" style="width:100%;min-height:110px;resize:vertical;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit" placeholder="输入第二段文本">AI 正在影响我们的日常生活。</textarea></div></div>
+  <div class="actions"><button class="btn" id="quickSimilarityRun" onclick="runQuickSimilarity()">比较相似度　→</button></div>
+  <div id="quickSimilarityError" class="sub" style="display:none;color:#b42318;margin-top:12px"></div>
+  <div id="quickSimilarityResult" style="display:none;margin-top:16px"><div class="metric-row" id="quickSimilarityMetrics"></div><div class="sub" id="quickSimilarityUsage" style="margin-top:8px"></div><div class="test-result" id="quickSimilarityVectors"></div></div>
+ </section>
+ <section class="panel"><div class="panel-head"><div class="panel-title">综合评测工作台</div><span class="pill blue">EMBEDDING BENCHMARK</span></div>
   <div class="test-config"><div><label>模型资产</label><select id="embeddingAsset" onchange="refreshEmbeddingModels()"></select></div><div><label>Embedding 模型</label><select id="embeddingModel"></select></div><div><label>API Key（可选）</label><input id="embeddingApiKey" type="password" autocomplete="off" placeholder="无需鉴权可留空"></div></div>
   <div style="margin-top:18px"><label>评测类型</label><select id="embeddingMode" onchange="switchEmbeddingMode()" style="width:100%;max-width:360px;border:1px solid #dce4ee;border-radius:7px;padding:10px;background:#fff"><option value="similarity">语义相似度 · 多文本矩阵</option><option value="retrieval">语义检索 · Top-K 排序</option><option value="performance">批量性能 · 吞吐与延迟</option></select></div>
   <div id="embeddingSimilarityPanel" style="margin-top:16px"><label>测试文本（每行一条，至少 2 条，最多 20 条）</label><textarea id="embeddingSimilarityTexts" style="width:100%;min-height:145px;resize:vertical;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit">人工智能正在改变人们的生活方式。
@@ -890,6 +897,30 @@ function isEmbeddingModel(model){return /embedding|embed(?:ding)?(?:[-_.]|$)|(^|
 function isRerankerModel(model){return /rerank|re-rank/i.test(String(model||''))}
 function openEmbeddingTest(assetId){const asset=(window.modelAssets||[]).find(x=>x.id===assetId);if(!asset)return;switchView('embedding');$('embeddingAsset').value=String(assetId);refreshEmbeddingModels();$('embeddingApiKey').value='';$('embeddingResult').style.display='none';$('embeddingError').style.display='none'}
 function refreshEmbeddingModels(){const asset=(window.modelAssets||[]).find(x=>String(x.id)===$('embeddingAsset').value);const models=(asset?.models||[]).filter(m=>isEmbeddingModel(m.id));$('embeddingModel').innerHTML=models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.id)+'</option>').join('')}
+async function runQuickSimilarity(){
+ const assetId=Number($('embeddingAsset').value),model=$('embeddingModel').value;
+ const textA=$('quickSimilarityTextA').value.trim(),textB=$('quickSimilarityTextB').value.trim();
+ if(!assetId||!model){alert('请选择模型资产和 Embedding 模型');return}
+ if(!textA||!textB){alert('请分别填写文本 A 和文本 B');return}
+ const button=$('quickSimilarityRun');button.disabled=true;button.textContent='正在比较…';
+ $('quickSimilarityError').style.display='none';$('quickSimilarityResult').style.display='none';
+ try{
+  const response=await fetch('/api/embedding/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:assetId,model,texts:[textA,textB],api_key:$('embeddingApiKey').value||null})});
+  const data=await response.json();if(!response.ok)throw new Error(data.detail||'相似度比较失败');
+  const score=data.similarity;
+  const scoreText=score===null?'无法计算':Number(score).toFixed(6);
+  $('quickSimilarityMetrics').innerHTML=[
+   ['余弦相似度',scoreText],
+   ['向量维度',data.dimensions],
+   ['接口耗时',data.latency_ms+' ms']
+  ].map(x=>'<div class="metric"><span class="sub">'+esc(x[0])+'</span><strong>'+esc(x[1])+'</strong></div>').join('');
+  const usage=data.usage;
+  $('quickSimilarityUsage').textContent=usage?'Token 用量：'+(usage.total_tokens??'接口未提供'):'接口未返回 Token 用量';
+  $('quickSimilarityVectors').innerHTML='<div class="panel-title" style="margin:14px 0 8px">向量预览（前 16 维）</div><div class="sub">文本 A：'+esc((data.vectors?.[0]?.preview||[]).join(', '))+'</div><div class="sub" style="margin-top:6px">文本 B：'+esc((data.vectors?.[1]?.preview||[]).join(', '))+'</div>';
+  $('quickSimilarityResult').style.display='block';
+ }catch(e){$('quickSimilarityError').textContent=e.message;$('quickSimilarityError').style.display='block'}
+ finally{button.disabled=false;button.textContent='比较相似度　→'}
+}
 function switchEmbeddingMode(){const mode=$('embeddingMode').value;$('embeddingSimilarityPanel').style.display=mode==='similarity'?'block':'none';$('embeddingRetrievalPanel').style.display=mode==='retrieval'?'block':'none';$('embeddingPerformancePanel').style.display=mode==='performance'?'block':'none';$('embeddingResult').style.display='none';$('embeddingError').style.display='none'}
 function renderEmbeddingMetrics(items){$('embeddingMetrics').innerHTML=items.map(x=>'<div class="metric"><span class="sub">'+esc(x[0])+'</span><strong>'+esc(x[1])+'</strong></div>').join('')}
 async function runEmbeddingEvaluation(){
