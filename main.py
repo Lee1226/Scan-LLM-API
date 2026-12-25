@@ -532,8 +532,8 @@ async function sendChat(){
   const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='',answer='';
   while(true){const {value,done}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});const frames=buffer.split(/\r?\n\r?\n/);buffer=frames.pop()||'';for(const frame of frames){try{parseChatFrame(frame,assistantBubble);answer=assistantBubble.textContent}catch(e){throw e}}}
   if(buffer.trim())parseChatFrame(buffer,assistantBubble);
-  chatMessages[chatMessages.length-1].content=assistantBubble.textContent;
   if(!assistantBubble.textContent)assistantBubble.textContent='（模型未返回文本内容）';
+  chatMessages[chatMessages.length-1].content=assistantBubble.textContent;
  }catch(e){assistantBubble.className='chat-msg error';assistantBubble.textContent=e.message;chatMessages.pop()}
  finally{send.disabled=false;input.disabled=false;input.focus()}
 }
