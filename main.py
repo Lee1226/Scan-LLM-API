@@ -329,15 +329,7 @@ async def run_scan(task_id: str, request: ScanRequest) -> None:
                     host, port = next(jobs)
                 except StopIteration:
                     return
-                existing = known_assets.get((host, port))
-                if existing:
-                    result = {
-                        "host": host, "port": port, "state": "open",
-                        "latency_ms": None, "service": "已收录模型接口（跳过重复扫描）",
-                        "existing_asset": existing,
-                    }
-                else:
-                    result = await probe_port(host, port, request.timeout, sem)
+                result = await probe_port(host, port, request.timeout, sem)
                 async with progress_lock:
                     done += 1
                     task["progress"] = round(done / total * 100, 1)
@@ -365,7 +357,7 @@ async def run_scan(task_id: str, request: ScanRequest) -> None:
                 else:
                     item["api"] = await inspect_models(client, item["host"], item["port"])
                     item["service"] = "OpenAI Compatible API" if item["api"]["detected"] else "开放端口"
-                    if item["api"]["detected"] and item["api"]["models"]:
+                    if item["api"]["detected"]:
                         if save_model_asset(item["host"], item["port"], item["api"]):
                             item["api"]["asset_saved"] = True
                         else:
