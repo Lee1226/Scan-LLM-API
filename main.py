@@ -20,7 +20,7 @@ DEFAULT_PATHS = ["/v1/models", "/models"]
 
 
 MAX_SCAN_ADDRESSES = 65536
-MAX_PORT_PROBES = 250000
+MAX_PORT_PROBES = 1000000
 
 
 class ScanRequest(BaseModel):
