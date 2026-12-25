@@ -37,6 +37,8 @@ def validate_ip(value: str) -> str:
         ip = ipaddress.ip_address(value)
     except ValueError as exc:
         raise ValueError(f"无效的 IP 地址：{value}") from exc
+    if ip.version != 4:
+        raise ValueError("当前网段扫描版本仅支持 IPv4 地址")
     if not (ip.is_private or ip.is_loopback or ip.is_link_local):
         raise ValueError(f"为避免误扫公网目标，仅允许内网、回环或链路本地 IP：{value}")
     return str(ip)
@@ -174,6 +176,7 @@ async def run_scan(task_id: str, request: ScanRequest) -> None:
         results = []
         # 固定数量 worker，避免大网段扫描时一次性创建海量协程。
         jobs = iter((host, port) for host in hosts for port in ports)
+        sem = asyncio.Semaphore(request.concurrency)
         progress_lock = asyncio.Lock()
         done = 0
 
@@ -184,7 +187,7 @@ async def run_scan(task_id: str, request: ScanRequest) -> None:
                     host, port = next(jobs)
                 except StopIteration:
                     return
-                result = await probe_port(host, port, request.timeout, asyncio.Semaphore(1))
+                result = await probe_port(host, port, request.timeout, sem)
                 async with progress_lock:
                     done += 1
                     task["progress"] = round(done / total * 100, 1)
