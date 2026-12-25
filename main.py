@@ -4,6 +4,7 @@ import asyncio
 import ipaddress
 from contextlib import contextmanager
 import json
+import math
 import socket
 import sqlite3
 import time
@@ -38,6 +39,13 @@ class ChatRequest(BaseModel):
     asset_id: int = Field(ge=1)
     model: str = Field(min_length=1, max_length=512)
     messages: list[ChatMessage] = Field(min_length=1, max_length=40)
+    api_key: str | None = Field(default=None, max_length=4096)
+
+
+class EmbeddingTestRequest(BaseModel):
+    asset_id: int = Field(ge=1)
+    model: str = Field(min_length=1, max_length=512)
+    texts: list[str] = Field(min_length=1, max_length=20)
     api_key: str | None = Field(default=None, max_length=4096)
 
 
@@ -472,6 +480,76 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+@app.post("/api/embedding/test")
+async def embedding_test(request: EmbeddingTestRequest) -> dict[str, Any]:
+    """调用 OpenAI-compatible Embeddings API，返回向量摘要及可选的两文本相似度。"""
+    asset = get_model_asset(request.asset_id)
+    if not asset:
+        raise HTTPException(404, "模型资产不存在或已被删除")
+    available_models = {str(item.get("id", "")) for item in asset["models"] if item.get("id")}
+    if request.model not in available_models:
+        raise HTTPException(400, "所选模型不属于该资产记录的模型列表")
+    texts = [value.strip() for value in request.texts]
+    if any(not value for value in texts):
+        raise HTTPException(400, "测试文本不能为空")
+    if sum(len(value) for value in texts) > 40000:
+        raise HTTPException(400, "单次测试文本总长度不能超过 40,000 个字符")
+    base_url = str(asset.get("base_url", "")).rstrip("/")
+    if not base_url.startswith(("http://", "https://")):
+        raise HTTPException(400, "扫描结果中的模型接口地址无效")
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if request.api_key and request.api_key.strip():
+        headers["Authorization"] = "Bearer " + request.api_key.strip()
+    started = time.perf_counter()
+    try:
+        timeout = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, verify=False) as client:
+            response = await client.post(base_url + "/v1/embeddings", headers=headers,
+                                         json={"model": request.model, "input": texts})
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "Embedding 接口响应超时") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"连接 Embedding 接口失败：{str(exc)[:500]}") from exc
+    if response.status_code < 200 or response.status_code >= 300:
+        detail = response.text[:3000] or response.reason_phrase
+        raise HTTPException(response.status_code if response.status_code < 500 else 502,
+                            f"Embedding 接口返回 HTTP {response.status_code}: {detail}")
+    try:
+        payload = response.json()
+        data = payload.get("data", []) if isinstance(payload, dict) else []
+        ordered = sorted(data, key=lambda item: item.get("index", 0) if isinstance(item, dict) else 0)
+        vectors = [item.get("embedding") for item in ordered if isinstance(item, dict)]
+        if len(vectors) != len(texts) or any(
+            not isinstance(vector, list) or not vector or
+            any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in vector)
+            for vector in vectors
+        ):
+            raise ValueError("返回的 embedding 数量或向量格式不符合预期")
+        dimensions = {len(vector) for vector in vectors}
+        if len(dimensions) != 1:
+            raise ValueError("同一次请求返回的向量维度不一致")
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(502, f"无法解析 Embedding 接口响应：{str(exc)[:300]}") from exc
+    similarity = None
+    if len(vectors) >= 2:
+        left, right = vectors[0], vectors[1]
+        dot = sum(a * b for a, b in zip(left, right))
+        norm_left = math.sqrt(sum(a * a for a in left))
+        norm_right = math.sqrt(sum(b * b for b in right))
+        similarity = round(dot / (norm_left * norm_right), 6) if norm_left and norm_right else None
+    return {
+        "model": request.model, "text_count": len(texts),
+        "dimensions": next(iter(dimensions)), "latency_ms": elapsed_ms,
+        "usage": payload.get("usage") if isinstance(payload, dict) else None,
+        "similarity": similarity,
+        "vectors": [{"index": index, "text": texts[index], "dimensions": len(vector),
+                     "preview": [round(float(value), 6) for value in vector[:16]],
+                     "preview_count": min(16, len(vector))}
+                    for index, vector in enumerate(vectors)],
+    }
+
+
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "service": "Scan LLM API"}
@@ -551,13 +629,13 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 .actions{display:flex;justify-content:flex-end;margin-top:16px}.progress-wrap{height:7px;background:#edf1f6;border-radius:8px;overflow:hidden;margin-top:10px}.progress{height:100%;background:#3478f6;width:0%;transition:width .25s}
 .table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}th{text-align:left;color:#8995a5;font-size:11px;font-weight:600;background:#fafbfd}td,th{padding:13px 12px;border-bottom:1px solid #edf1f5}td{font-size:12px}.pill{padding:4px 8px;border-radius:20px;font-size:11px;background:#edf2f8;color:#66758a}.pill.green{background:#e9f8f0;color:#13945e}.pill.blue{background:#edf3ff;color:#2863db}.empty{text-align:center;color:#9aa5b3;padding:38px}
 .detail{background:#f8faff;border:1px solid #e6edf8;border-radius:8px;padding:12px;margin-top:8px;white-space:normal;min-width:250px}.model{display:inline-block;background:#eaf1ff;color:#285dca;padding:3px 8px;border-radius:5px;margin:3px;font-size:11px}
-.chat-mask{display:none;position:fixed;inset:0;background:#17243a66;z-index:50;align-items:center;justify-content:center;padding:20px}.chat-dialog{width:min(820px,100%);height:min(760px,92vh);background:#fff;border-radius:14px;box-shadow:0 24px 80px #10213a40;display:flex;flex-direction:column;overflow:hidden}.chat-head{padding:17px 21px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}.chat-head h2{font-size:17px;margin:0}.chat-meta{font-size:12px;color:var(--muted);margin-top:3px}.chat-close{border:0;background:#f1f4f8;border-radius:7px;padding:7px 11px;cursor:pointer}.chat-config{padding:13px 20px;border-bottom:1px solid var(--line);display:grid;grid-template-columns:1fr 1fr;gap:12px}.chat-config label{margin-bottom:5px}.chat-config select,.chat-config input{width:100%;border:1px solid #dce4ee;border-radius:7px;padding:9px;background:#fff}.chat-messages{flex:1;overflow:auto;padding:20px;background:#f7f9fc;display:flex;flex-direction:column;gap:14px}.chat-msg{max-width:85%;padding:11px 14px;border-radius:11px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}.chat-msg.user{align-self:flex-end;background:#e8f0ff;color:#1d4fb5}.chat-msg.assistant{align-self:flex-start;background:#fff;border:1px solid #e7edf4}.chat-msg.error{align-self:flex-start;background:#fff1f0;color:#b42318;border:1px solid #ffd7d2}.chat-compose{padding:14px 18px;border-top:1px solid var(--line);display:flex;gap:10px;align-items:flex-end}.chat-compose textarea{flex:1;resize:vertical;min-height:66px;max-height:160px;border:1px solid #dce4ee;border-radius:8px;padding:10px;font:inherit;outline:none}.chat-compose textarea:focus{border-color:#6d9af6}.chat-hint{font-size:11px;color:#98a3b2;padding:0 20px 10px}@media(max-width:650px){.chat-mask{padding:0}.chat-dialog{height:100vh;border-radius:0}.chat-config{grid-template-columns:1fr}.chat-msg{max-width:94%}}
+.chat-mask{display:none;position:fixed;inset:0;background:#17243a66;z-index:50;align-items:center;justify-content:center;padding:20px}.chat-dialog{width:min(820px,100%);height:min(760px,92vh);background:#fff;border-radius:14px;box-shadow:0 24px 80px #10213a40;display:flex;flex-direction:column;overflow:hidden}.chat-head{padding:17px 21px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}.chat-head h2{font-size:17px;margin:0}.chat-meta{font-size:12px;color:var(--muted);margin-top:3px}.chat-close{border:0;background:#f1f4f8;border-radius:7px;padding:7px 11px;cursor:pointer}.chat-config{padding:13px 20px;border-bottom:1px solid var(--line);display:grid;grid-template-columns:1fr 1fr;gap:12px}.chat-config label{margin-bottom:5px}.chat-config select,.chat-config input{width:100%;border:1px solid #dce4ee;border-radius:7px;padding:9px;background:#fff}.chat-messages{flex:1;overflow:auto;padding:20px;background:#f7f9fc;display:flex;flex-direction:column;gap:14px}.chat-msg{max-width:85%;padding:11px 14px;border-radius:11px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}.chat-msg.user{align-self:flex-end;background:#e8f0ff;color:#1d4fb5}.chat-msg.assistant{align-self:flex-start;background:#fff;border:1px solid #e7edf4}.chat-msg.error{align-self:flex-start;background:#fff1f0;color:#b42318;border:1px solid #ffd7d2}.chat-compose{padding:14px 18px;border-top:1px solid var(--line);display:flex;gap:10px;align-items:flex-end}.chat-compose textarea{flex:1;resize:vertical;min-height:66px;max-height:160px;border:1px solid #dce4ee;border-radius:8px;padding:10px;font:inherit;outline:none}.chat-compose textarea:focus{border-color:#6d9af6}.chat-hint{font-size:11px;color:#98a3b2;padding:0 20px 10px}.test-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.test-grid textarea{width:100%;min-height:115px;resize:vertical;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit;color:var(--ink)}.test-config{display:grid;grid-template-columns:1fr 1fr 1fr;gap:13px}.test-config select,.test-config input{width:100%;border:1px solid #dce4ee;border-radius:7px;padding:10px;background:#fff}.metric-row{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.metric{background:#f6f8fb;border:1px solid var(--line);border-radius:9px;padding:14px}.metric strong{display:block;font-size:22px;margin-top:5px}.vector-preview{font:12px/1.7 Consolas,monospace;overflow-wrap:anywhere;background:#f7f9fc;border:1px solid var(--line);border-radius:8px;padding:12px;max-height:150px;overflow:auto}.test-result{margin-top:16px}@media(max-width:650px){.chat-mask{padding:0}.chat-dialog{height:100vh;border-radius:0}.chat-config{grid-template-columns:1fr}.chat-msg{max-width:94%}}
 @media(max-width:1000px){.sidebar{width:190px}.cards{grid-template-columns:repeat(2,1fr)}.form-grid{grid-template-columns:1fr 1fr}}@media(max-width:650px){.sidebar{display:none}.content{padding:20px 14px}.top{padding:0 16px}.cards{gap:9px}.stat{padding:14px}.form-grid{grid-template-columns:1fr}}
 </style></head>
 <body><div class="app">
 <aside class="sidebar"><div class="brand"><div class="logo">⌕</div>Scan LLM API</div>
 <div class="nav-label">工作台</div><div class="nav active" id="navDashboard" onclick="switchView('dashboard')">▦　总览仪表盘</div><div class="nav" onclick="switchView('dashboard')">◎　网络与端口扫描</div>
-<div class="nav-label">数据管理</div><div class="nav" id="navAssets" onclick="switchView('assets')">▣　模型资产库</div><div style="margin:35px 10px 0;color:#a0aaba;font-size:11px">FASTAPI · LOCAL WEB TOOL</div></aside>
+<div class="nav-label">数据管理</div><div class="nav" id="navAssets" onclick="switchView('assets')">▣　模型资产库</div><div class="nav" id="navEmbedding" onclick="switchView('embedding')">⌁　Embedding 测试</div><div style="margin:35px 10px 0;color:#a0aaba;font-size:11px">FASTAPI · LOCAL WEB TOOL</div></aside>
 <main class="main"><header class="top"><div class="crumb" id="pageCrumb">工作台　/　总览仪表盘</div><div class="status">● 服务运行中</div></header>
 <div class="content" id="dashboardView"><div class="heading"><div><h1>模型接口探测总览</h1><div class="sub">扫描内网服务端口，自动发现并识别 OpenAI 兼容模型 API。</div></div></div>
 <section class="cards">
@@ -584,6 +662,15 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
  <section class="panel"><div class="panel-head"><div class="panel-title">已发现的模型接口</div><span class="pill" id="assetListCount">0 条资产</span></div>
   <div class="table-wrap"><table><thead><tr><th>IP 地址</th><th>端口</th><th>接口地址</th><th>模型数量</th><th>首次发现</th><th>操作</th></tr></thead><tbody id="assetRows"><tr><td colspan="6" class="empty">暂无模型资产，扫描发现模型 API 后会自动收录。</td></tr></tbody></table></div>
  </section>
+</div>
+<div class="content" id="embeddingView" style="display:none">
+ <div class="heading"><div><h1>Embedding 模型测试</h1><div class="sub">调用 OpenAI-compatible /v1/embeddings 接口，验证文本向量化并比较语义相似度。</div></div><button class="btn secondary" onclick="switchView('assets')">返回模型资产库</button></div>
+ <section class="panel"><div class="panel-head"><div class="panel-title">测试配置</div><span class="pill blue">TEXT EMBEDDINGS</span></div>
+  <div class="test-config"><div><label>模型资产</label><select id="embeddingAsset" onchange="refreshEmbeddingModels()"></select></div><div><label>Embedding 模型</label><select id="embeddingModel"></select></div><div><label>API Key（可选）</label><input id="embeddingApiKey" type="password" autocomplete="off" placeholder="无需鉴权可留空"></div></div>
+  <div class="test-grid" style="margin-top:18px"><div><label>文本 A</label><textarea id="embeddingTextA" placeholder="输入第一段文本">人工智能正在改变人们的生活方式。</textarea></div><div><label>文本 B（用于相似度比较，可选）</label><textarea id="embeddingTextB" placeholder="输入另一段待比较文本">AI 正在影响我们的日常生活。</textarea></div></div>
+  <div class="actions"><button class="btn" id="embeddingRun" onclick="runEmbeddingTest()">生成向量并计算相似度　→</button></div><div id="embeddingError" class="sub" style="display:none;color:#b42318;margin-top:12px"></div>
+ </section>
+ <section class="panel" id="embeddingResult" style="display:none"><div class="panel-head"><div class="panel-title">测试结果</div><span class="pill green">请求成功</span></div><div class="metric-row"><div class="metric"><span class="sub">向量维度</span><strong id="embeddingDimensions">—</strong></div><div class="metric"><span class="sub">接口耗时</span><strong id="embeddingLatency">—</strong></div><div class="metric"><span class="sub">余弦相似度</span><strong id="embeddingSimilarity">—</strong></div></div><div id="embeddingVectors" class="test-result"></div><div class="sub" id="embeddingUsage" style="margin-top:12px"></div></section>
 </div>
 </main></div>
 <div class="chat-mask" id="chatMask" onclick="if(event.target===this)closeChat()"><section class="chat-dialog" role="dialog" aria-modal="true" aria-label="模型在线对话"><header class="chat-head"><div><h2>模型在线对话</h2><div class="chat-meta" id="chatMeta">选择模型并开始提问</div></div><button class="chat-close" onclick="closeChat()">关闭</button></header><div class="chat-config"><div><label>模型</label><select id="chatModel"></select></div><div><label>API Key（可选，仅本次会话使用）</label><input id="chatApiKey" type="password" autocomplete="off" placeholder="无需鉴权可留空"></div></div><div class="chat-messages" id="chatMessages"><div class="sub" style="text-align:center;margin:auto">向模型发送第一条消息，开始对话。</div></div><div class="chat-hint">支持多轮上下文 · 流式输出 · Ctrl + Enter 发送</div><footer class="chat-compose"><textarea id="chatInput" placeholder="输入消息……"></textarea><button class="btn" id="chatSend" onclick="sendChat()">发送</button></footer></section></div>
@@ -639,6 +726,20 @@ function renderResults(rows){
 }
 function toggleDetail(i){const el=$('detail'+i);el.style.display=el.style.display==='none'?'block':'none'}
 let chatTarget=null,chatMessages=[];
+function isEmbeddingModel(model){return /embedding|embed(?:ding)?(?:[-_.]|$)/i.test(String(model||''))}
+function openEmbeddingTest(assetId,modelId){const asset=(window.modelAssets||[]).find(x=>x.id===assetId);if(!asset)return;switchView('embedding');$('embeddingAsset').value=String(assetId);refreshEmbeddingModels();if(modelId)$('embeddingModel').value=modelId;$('embeddingApiKey').value='';$('embeddingResult').style.display='none';$('embeddingError').style.display='none'}
+function refreshEmbeddingModels(){const asset=(window.modelAssets||[]).find(x=>String(x.id)===$('embeddingAsset').value);const models=(asset?.models||[]).filter(m=>isEmbeddingModel(m.id));$('embeddingModel').innerHTML=models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.id)+'</option>').join('')}
+async function runEmbeddingTest(){
+ const assetId=Number($('embeddingAsset').value),model=$('embeddingModel').value;
+ const texts=[$('embeddingTextA').value.trim(),$('embeddingTextB').value.trim()].filter(Boolean);
+ if(!assetId||!model){alert('请选择 Embedding 模型资产和模型');return}if(!texts.length){alert('至少输入一段测试文本');return}
+ const button=$('embeddingRun');button.disabled=true;button.textContent='正在请求模型…';$('embeddingError').style.display='none';$('embeddingResult').style.display='none';
+ try{const response=await fetch('/api/embedding/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:assetId,model,texts,api_key:$('embeddingApiKey').value||null})});const data=await response.json();if(!response.ok)throw new Error(data.detail||'Embedding 测试失败');
+ $('embeddingDimensions').textContent=data.dimensions;$('embeddingLatency').textContent=data.latency_ms+' ms';$('embeddingSimilarity').textContent=data.similarity===null?'—':data.similarity;
+ $('embeddingVectors').innerHTML=data.vectors.map((v,i)=>'<div style="margin-top:14px"><b>文本 '+(i+1)+' 向量预览</b><div class="sub" style="margin:5px 0">'+esc(v.text)+'</div><div class="vector-preview">['+v.preview.join(', ')+(v.dimensions>v.preview_count?', …':'')+']</div></div>').join('');
+ $('embeddingUsage').textContent=data.usage?'Token 用量：'+JSON.stringify(data.usage):'接口未返回 Token 用量信息';$('embeddingResult').style.display='block';
+ }catch(e){$('embeddingError').textContent=e.message;$('embeddingError').style.display='block'}finally{button.disabled=false;button.textContent='生成向量并计算相似度　→'}
+}
 function openAssetChat(id){
  const asset=(window.modelAssets||[]).find(x=>x.id===id);if(!asset)return;
  chatTarget={asset_id:asset.id};
@@ -648,10 +749,9 @@ function openAssetChat(id){
  $('chatMask').style.display='flex';$('chatInput').focus();
 }
 function switchView(view){
- const assets=view==='assets';$('dashboardView').style.display=assets?'none':'block';$('assetsView').style.display=assets?'block':'none';
- $('navDashboard').classList.toggle('active',!assets);$('navAssets').classList.toggle('active',assets);
- $('pageCrumb').textContent=assets?'数据管理　/　模型资产库':'工作台　/　总览仪表盘';
- if(assets)loadAssets();
+ const assets=view==='assets',embedding=view==='embedding';$('dashboardView').style.display=assets||embedding?'none':'block';$('assetsView').style.display=assets?'block':'none';$('embeddingView').style.display=embedding?'block':'none';
+ $('navDashboard').classList.toggle('active',!assets&&!embedding);$('navAssets').classList.toggle('active',assets);$('navEmbedding').classList.toggle('active',embedding);
+ $('pageCrumb').textContent=assets?'数据管理　/　模型资产库':embedding?'模型测试　/　Embedding 测试':'工作台　/　总览仪表盘';if(assets||embedding)loadAssets();
 }
 async function loadAssets(){
  try{
@@ -659,7 +759,8 @@ async function loadAssets(){
   window.modelAssets=assets;$('assetCount').textContent=assets.length;$('assetListCount').textContent=assets.length+' 条资产';
   $('assetModelCount').textContent=assets.reduce((n,a)=>n+a.models.length,0);
   if(!assets.length){$('assetRows').innerHTML='<tr><td colspan="6" class="empty">暂无模型资产，扫描发现模型 API 后会自动收录。</td></tr>';return}
-  $('assetRows').innerHTML=assets.map(a=>'<tr><td><b>'+esc(a.host)+'</b></td><td>'+a.port+'</td><td>'+esc(a.base_url+a.endpoint)+'</td><td>'+a.models.length+'</td><td>'+esc(new Date(a.first_seen).toLocaleString())+'</td><td>'+(a.models.length?'<button class="btn" onclick="openAssetChat('+a.id+')">在线对话</button>':'<span class="sub">暂无模型 ID</span>')+' <button class="btn secondary" onclick="deleteAsset('+a.id+')">删除</button><div class="detail">'+a.models.map(m=>'<span class="model">'+esc(m.id)+'</span>').join('')+'</div></td></tr>').join('');
+  $('assetRows').innerHTML=assets.map(a=>'<tr><td><b>'+esc(a.host)+'</b></td><td>'+a.port+'</td><td>'+esc(a.base_url+a.endpoint)+'</td><td>'+a.models.length+'</td><td>'+esc(new Date(a.first_seen).toLocaleString())+'</td><td>'+a.models.map(m=>isEmbeddingModel(m.id)?'<button class="btn" onclick="openEmbeddingTest('+a.id+',\''+esc(m.id)+'\')">Embedding 测试</button>':'<button class="btn secondary" onclick="openAssetChat('+a.id+')">在线对话</button>').join(' ')+' <button class="btn secondary" onclick="deleteAsset('+a.id+')">删除</button><div class="detail">'+a.models.map(m=>'<span class="model">'+esc(m.id)+'</span>').join('')+'</div></td></tr>').join('');
+  const embeddingAssets=assets.filter(a=>a.models.some(m=>isEmbeddingModel(m.id)));$('embeddingAsset').innerHTML=embeddingAssets.map(a=>'<option value="'+a.id+'">'+esc(a.host+':'+a.port+' · '+a.base_url)+'</option>').join('');refreshEmbeddingModels();
  }catch(e){alert(e.message)}
 }
 async function deleteAsset(id){
