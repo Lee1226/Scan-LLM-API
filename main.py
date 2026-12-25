@@ -4,8 +4,10 @@ import asyncio
 import ipaddress
 import json
 import socket
+import sqlite3
 import time
 import uuid
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -18,6 +20,7 @@ app = FastAPI(title="Scan LLM API", version="0.1.0", description="可视化网�
 
 TASKS: dict[str, dict[str, Any]] = {}
 TASK_RUNNERS: dict[str, asyncio.Task[None]] = {}
+DB_PATH = Path(__file__).resolve().parent / "data" / "scan_llm_api.sqlite3"
 DEFAULT_PATHS = ["/v1/models", "/models"]
 
 
@@ -31,9 +34,7 @@ class ChatMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    task_id: str = Field(min_length=1, max_length=64)
-    host: str = Field(min_length=1, max_length=64)
-    port: int = Field(ge=1, le=65535)
+    asset_id: int = Field(ge=1)
     model: str = Field(min_length=1, max_length=512)
     messages: list[ChatMessage] = Field(min_length=1, max_length=40)
     api_key: str | None = Field(default=None, max_length=4096)
@@ -47,6 +48,77 @@ class ScanRequest(BaseModel):
     port_spec: str | None = Field(default=None, max_length=20000)
     timeout: float = Field(default=0.35, ge=0.1, le=3.0)
     concurrency: int = Field(default=200, ge=1, le=500)
+
+
+def db_connect() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_database() -> None:
+    with db_connect() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS model_assets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                base_url TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                status_code INTEGER,
+                latency_ms REAL,
+                models_json TEXT NOT NULL,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                UNIQUE(host, port, base_url, endpoint)
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_model_assets_host_port ON model_assets(host, port)")
+
+
+def asset_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"], "host": row["host"], "port": row["port"],
+        "base_url": row["base_url"], "endpoint": row["endpoint"],
+        "status_code": row["status_code"], "latency_ms": row["latency_ms"],
+        "models": json.loads(row["models_json"]),
+        "first_seen": row["first_seen"], "last_seen": row["last_seen"],
+    }
+
+
+def find_asset_by_host_port(host: str, port: int) -> dict[str, Any] | None:
+    with db_connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM model_assets WHERE host=? AND port=? ORDER BY id LIMIT 1",
+            (host, port),
+        ).fetchone()
+    return asset_from_row(row) if row else None
+
+
+def save_model_asset(host: str, port: int, api: dict[str, Any]) -> bool:
+    now = datetime.now(timezone.utc).isoformat()
+    with db_connect() as conn:
+        existing = conn.execute(
+            "SELECT id FROM model_assets WHERE host=? AND port=?",
+            (host, port),
+        ).fetchone()
+        if existing:
+            return False
+        conn.execute(
+            """INSERT INTO model_assets
+               (host, port, base_url, endpoint, status_code, latency_ms, models_json, first_seen, last_seen)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (host, port, api["base_url"], api["endpoint"], api.get("status_code"),
+             api.get("latency_ms"), json.dumps(api.get("models", []), ensure_ascii=False), now, now),
+        )
+    return True
+
+
+def get_model_asset(asset_id: int) -> dict[str, Any] | None:
+    with db_connect() as conn:
+        row = conn.execute("SELECT * FROM model_assets WHERE id=?", (asset_id,)).fetchone()
+    return asset_from_row(row) if row else None
 
 
 def validate_ip(value: str) -> str:
@@ -216,6 +288,9 @@ async def inspect_models(client: httpx.AsyncClient, host: str, port: int) -> dic
             "latency_ms": None, "models": [], "model_count": 0, "error": "; ".join(errors[-4:])}
 
 
+init_database()
+
+
 async def run_scan(task_id: str, request: ScanRequest) -> None:
     task = TASKS[task_id]
     try:
@@ -251,11 +326,31 @@ async def run_scan(task_id: str, request: ScanRequest) -> None:
         await asyncio.gather(*(worker() for _ in range(min(request.concurrency, total))))
         task["results"] = sorted(results, key=lambda x: (x["host"], x["port"]))
         task["status"] = "identifying"
+        skipped_existing = 0
         async with httpx.AsyncClient(timeout=2.5, follow_redirects=False, verify=False) as client:
             for item in task["results"]:
-                item["api"] = await inspect_models(client, item["host"], item["port"])
-                item["service"] = "OpenAI Compatible API" if item["api"]["detected"] else "开放端口"
+                existing = find_asset_by_host_port(item["host"], item["port"])
+                if existing:
+                    item["api"] = {
+                        "detected": True, "base_url": existing["base_url"],
+                        "endpoint": existing["endpoint"], "status_code": existing["status_code"],
+                        "latency_ms": existing["latency_ms"], "models": existing["models"],
+                        "model_count": len(existing["models"]), "error": "",
+                        "asset_id": existing["id"], "skipped_existing": True,
+                    }
+                    item["service"] = "已收录模型接口（跳过重复探测）"
+                    skipped_existing += 1
+                else:
+                    item["api"] = await inspect_models(client, item["host"], item["port"])
+                    item["service"] = "OpenAI Compatible API" if item["api"]["detected"] else "开放端口"
+                    if item["api"]["detected"] and item["api"]["models"]:
+                        if save_model_asset(item["host"], item["port"], item["api"]):
+                            item["api"]["asset_saved"] = True
+                        else:
+                            item["api"]["skipped_existing"] = True
+                            skipped_existing += 1
                 task["detected_apis"] = sum(1 for x in task["results"] if x.get("api", {}).get("detected"))
+                task["skipped_existing"] = skipped_existing
         task.update(status="completed", progress=100,
                     finished_at=datetime.now(timezone.utc).isoformat())
     except asyncio.CancelledError:
@@ -270,24 +365,34 @@ async def index() -> str:
     return INDEX_HTML
 
 
+@app.get("/api/assets")
+async def list_assets() -> list[dict[str, Any]]:
+    with db_connect() as conn:
+        rows = conn.execute("SELECT * FROM model_assets ORDER BY last_seen DESC, id DESC").fetchall()
+    return [asset_from_row(row) for row in rows]
+
+
+@app.delete("/api/assets/{asset_id}")
+async def delete_asset(asset_id: int) -> dict[str, Any]:
+    with db_connect() as conn:
+        cursor = conn.execute("DELETE FROM model_assets WHERE id=?", (asset_id,))
+        if cursor.rowcount == 0:
+            raise HTTPException(404, "模型资产不存在")
+    return {"id": asset_id, "deleted": True}
+
+
 @app.post("/api/chat/stream")
 async def chat_stream(request: ChatRequest) -> StreamingResponse:
-    """仅允许调用当前进程扫描结果中已识别的模型接口。"""
-    task = TASKS.get(request.task_id)
-    if not task:
-        raise HTTPException(404, "扫描任务不存在或服务重启后任务记录已失效，请重新扫描")
+    """仅允许对持久化模型资产发起在线对话。"""
+    asset = get_model_asset(request.asset_id)
+    if not asset:
+        raise HTTPException(404, "模型资产不存在或已被删除")
 
-    target = next((item for item in task.get("results", [])
-                   if item.get("host") == request.host and item.get("port") == request.port), None)
-    if not target or not target.get("api", {}).get("detected"):
-        raise HTTPException(404, "该地址不是本次扫描中已识别的模型 API")
-
-    api = target["api"]
-    available_models = {str(item.get("id", "")) for item in api.get("models", []) if item.get("id")}
+    available_models = {str(item.get("id", "")) for item in asset["models"] if item.get("id")}
     if request.model not in available_models:
-        raise HTTPException(400, "所选模型不属于该接口返回的模型列表")
+        raise HTTPException(400, "所选模型不属于该资产记录的模型列表")
 
-    base_url = str(api.get("base_url", "")).rstrip("/")
+    base_url = str(asset.get("base_url", "")).rstrip("/")
     if not base_url.startswith(("http://", "https://")):
         raise HTTPException(400, "扫描结果中的模型接口地址无效")
     chat_url = base_url + "/v1/chat/completions"
@@ -437,10 +542,10 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 </style></head>
 <body><div class="app">
 <aside class="sidebar"><div class="brand"><div class="logo">⌕</div>Scan LLM API</div>
-<div class="nav-label">工作台</div><div class="nav active">▦　总览仪表盘</div><div class="nav">◎　网络与端口扫描</div><div class="nav">⌘　模型接口探测</div><div class="nav">◇　多模态能力检测</div>
-<div class="nav-label">数据管理</div><div class="nav">▤　探测记录</div><div style="margin:35px 10px 0;color:#a0aaba;font-size:11px">FASTAPI · LOCAL WEB TOOL</div></aside>
-<main class="main"><header class="top"><div class="crumb">工作台　/　总览仪表盘</div><div class="status">● 服务运行中</div></header>
-<div class="content"><div class="heading"><div><h1>模型接口探测总览</h1><div class="sub">扫描内网服务端口，自动发现并识别 OpenAI 兼容模型 API。</div></div></div>
+<div class="nav-label">工作台</div><div class="nav active" id="navDashboard" onclick="switchView('dashboard')">▦　总览仪表盘</div><div class="nav" onclick="switchView('dashboard')">◎　网络与端口扫描</div>
+<div class="nav-label">数据管理</div><div class="nav" id="navAssets" onclick="switchView('assets')">▣　模型资产库</div><div style="margin:35px 10px 0;color:#a0aaba;font-size:11px">FASTAPI · LOCAL WEB TOOL</div></aside>
+<main class="main"><header class="top"><div class="crumb" id="pageCrumb">工作台　/　总览仪表盘</div><div class="status">● 服务运行中</div></header>
+<div class="content" id="dashboardView"><div class="heading"><div><h1>模型接口探测总览</h1><div class="sub">扫描内网服务端口，自动发现并识别 OpenAI 兼容模型 API。</div></div></div>
 <section class="cards">
 <div class="card stat"><div class="label">扫描任务</div><div class="value" id="statTasks">0</div><div class="hint">累计创建任务</div></div>
 <div class="card stat"><div class="label">发现开放端口</div><div class="value" id="statPorts">0</div><div class="hint">当前页面任务结果</div></div>
@@ -455,7 +560,18 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 <div id="taskBox" style="display:none;margin-top:18px"><div style="display:flex;justify-content:space-between"><b id="taskStatus">正在扫描</b><span id="taskPercent">0%</span></div><div class="progress-wrap"><div class="progress" id="progress"></div></div><div class="sub" id="taskInfo" style="margin-top:8px;font-size:12px"></div></div></section>
 <section class="panel"><div class="panel-head"><div class="panel-title">扫描结果</div><span class="pill" id="resultCount">0 条记录</span></div>
 <div class="table-wrap"><table><thead><tr><th>目标地址</th><th>端口</th><th>服务识别</th><th>API 状态</th><th>模型数量</th><th>响应时间</th><th>操作</th></tr></thead><tbody id="results"><tr><td colspan="7" class="empty">尚无扫描结果，请先发起扫描</td></tr></tbody></table></div></section>
-</div></main></div>
+</div>
+<div class="content" id="assetsView" style="display:none">
+ <div class="heading"><div><h1>模型资产库</h1><div class="sub">集中管理扫描发现的模型接口，资产保存在本地 SQLite，服务重启后仍可使用。</div></div><button class="btn secondary" onclick="loadAssets()">刷新列表</button></div>
+ <section class="cards">
+  <div class="card stat"><div class="label">已收录接口</div><div class="value" id="assetCount">0</div><div class="hint">去重后的模型 API</div></div>
+  <div class="card stat"><div class="label">模型总数</div><div class="value" id="assetModelCount">0</div><div class="hint">资产库模型 ID 数量</div></div>
+ </section>
+ <section class="panel"><div class="panel-head"><div class="panel-title">已发现的模型接口</div><span class="pill" id="assetListCount">0 条资产</span></div>
+  <div class="table-wrap"><table><thead><tr><th>IP 地址</th><th>端口</th><th>接口地址</th><th>模型数量</th><th>首次发现</th><th>操作</th></tr></thead><tbody id="assetRows"><tr><td colspan="6" class="empty">暂无模型资产，扫描发现模型 API 后会自动收录。</td></tr></tbody></table></div>
+ </section>
+</div>
+</main></div>
 <div class="chat-mask" id="chatMask" onclick="if(event.target===this)closeChat()"><section class="chat-dialog" role="dialog" aria-modal="true" aria-label="模型在线对话"><header class="chat-head"><div><h2>模型在线对话</h2><div class="chat-meta" id="chatMeta">选择模型并开始提问</div></div><button class="chat-close" onclick="closeChat()">关闭</button></header><div class="chat-config"><div><label>模型</label><select id="chatModel"></select></div><div><label>API Key（可选，仅本次会话使用）</label><input id="chatApiKey" type="password" autocomplete="off" placeholder="无需鉴权可留空"></div></div><div class="chat-messages" id="chatMessages"><div class="sub" style="text-align:center;margin:auto">向模型发送第一条消息，开始对话。</div></div><div class="chat-hint">支持多轮上下文 · 流式输出 · Ctrl + Enter 发送</div><footer class="chat-compose"><textarea id="chatInput" placeholder="输入消息……"></textarea><button class="btn" id="chatSend" onclick="sendChat()">发送</button></footer></section></div>
 <script>
 let activeTask=null,pollTimer=null;
@@ -490,6 +606,7 @@ async function poll(){
   $('taskStatus').textContent=({queued:'等待执行',running:'正在扫描端口',identifying:'正在识别模型接口',stopping:'正在停止扫描',stopped:'已停止扫描',completed:'扫描完成',failed:'扫描失败'})[t.status]||t.status;
   $('taskInfo').textContent='目标 '+(t.target_count||'—')+' 个 IP · 已发现 '+t.open_ports+' 个开放端口 · '+t.detected_apis+' 个模型 API'+(t.error?' · '+t.error:'');
   if(t.results)renderResults(t.results);
+  $('taskInfo').textContent+=' · 已跳过重复资产 '+(t.skipped_existing||0)+' 个';
   if(['completed','failed','stopped'].includes(t.status)){$('startBtn').disabled=false;$('stopBtn').style.display='none';$('stopBtn').disabled=false;activeTask=null;return}
  }catch(e){console.error(e)}
  pollTimer=setTimeout(poll,700);
@@ -503,18 +620,37 @@ function renderResults(rows){
  if(!rows.length){$('results').innerHTML='<tr><td colspan="7" class="empty">扫描完成，未发现开放端口</td></tr>';return}
  $('results').innerHTML=rows.map((x,i)=>{const a=x.api||{},ok=a.detected;
  const models=(a.models||[]).map(m=>'<span class="model">'+esc(m.id)+'</span>').join('')||'—';
- return '<tr><td><b>'+esc(x.host)+'</b></td><td>'+x.port+'</td><td>'+esc(x.service)+'</td><td><span class="pill '+(ok?'green':'')+'">'+(ok?'已识别':'未识别')+'</span></td><td>'+(a.model_count||0)+'</td><td>'+(a.latency_ms??'—')+(a.latency_ms?' ms':'')+'</td><td><button class="btn secondary" onclick="toggleDetail('+i+')">详情</button> '+(ok&&a.models&&a.models.length?'<button class="btn" onclick="openChat('+i+')">在线对话</button>':'')+'<div id="detail'+i+'" style="display:none"><div class="detail"><b>接口地址：</b>'+esc(a.base_url||'—')+'<br><b>接口路径：</b>'+esc(a.endpoint||'—')+'<br><b>模型：</b>'+models+'<br><b>说明：</b>'+esc(a.error||'接口响应正常')+'</div></div></td></tr>'}).join('');
+ return '<tr><td><b>'+esc(x.host)+'</b></td><td>'+x.port+'</td><td>'+esc(x.service)+'</td><td><span class="pill '+(ok?'green':'')+'">'+(ok?'已识别':'未识别')+'</span></td><td>'+(a.model_count||0)+'</td><td>'+(a.latency_ms??'—')+(a.latency_ms?' ms':'')+'</td><td><button class="btn secondary" onclick="toggleDetail('+i+')">详情</button> '+(a.skipped_existing?'<span class="pill">已跳过重复</span>':'')+'<div id="detail'+i+'" style="display:none"><div class="detail"><b>接口地址：</b>'+esc(a.base_url||'—')+'<br><b>接口路径：</b>'+esc(a.endpoint||'—')+'<br><b>模型：</b>'+models+'<br><b>说明：</b>'+esc(a.error||'接口响应正常')+'</div></div></td></tr>'}).join('');
  window.currentRows=rows;
 }
 function toggleDetail(i){const el=$('detail'+i);el.style.display=el.style.display==='none'?'block':'none'}
 let chatTarget=null,chatMessages=[];
-function openChat(i){
- const row=(window.currentRows||[])[i],api=row&&row.api;if(!row||!api||!api.detected||!api.models||!api.models.length)return;
- chatTarget={task_id:row._task_id||activeTask,host:row.host,port:row.port};
- if(!chatTarget.task_id){alert('当前扫描任务上下文已失效，请重新扫描后再发起对话');return}
- $('chatModel').innerHTML=api.models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.id)+'</option>').join('');
- $('chatMeta').textContent=row.host+':'+row.port+' · '+(api.base_url||'');$('chatApiKey').value='';chatMessages=[];$('chatMessages').innerHTML='<div class="sub" style="text-align:center;margin:auto">向模型发送第一条消息，开始对话。</div>';
+function openAssetChat(id){
+ const asset=(window.modelAssets||[]).find(x=>x.id===id);if(!asset)return;
+ chatTarget={asset_id:asset.id};
+ $('chatModel').innerHTML=asset.models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.id)+'</option>').join('');
+ $('chatMeta').textContent=asset.host+':'+asset.port+' · '+asset.base_url;
+ $('chatApiKey').value='';chatMessages=[];$('chatMessages').innerHTML='<div class="sub" style="text-align:center;margin:auto">向模型发送第一条消息，开始对话。</div>';
  $('chatMask').style.display='flex';$('chatInput').focus();
+}
+function switchView(view){
+ const assets=view==='assets';$('dashboardView').style.display=assets?'none':'block';$('assetsView').style.display=assets?'block':'none';
+ $('navDashboard').classList.toggle('active',!assets);$('navAssets').classList.toggle('active',assets);
+ $('pageCrumb').textContent=assets?'数据管理　/　模型资产库':'工作台　/　总览仪表盘';
+ if(assets)loadAssets();
+}
+async function loadAssets(){
+ try{
+  const r=await fetch('/api/assets'),assets=await r.json();if(!r.ok)throw new Error(assets.detail||'加载模型资产失败');
+  window.modelAssets=assets;$('assetCount').textContent=assets.length;$('assetListCount').textContent=assets.length+' 条资产';
+  $('assetModelCount').textContent=assets.reduce((n,a)=>n+a.models.length,0);
+  if(!assets.length){$('assetRows').innerHTML='<tr><td colspan="6" class="empty">暂无模型资产，扫描发现模型 API 后会自动收录。</td></tr>';return}
+  $('assetRows').innerHTML=assets.map(a=>'<tr><td><b>'+esc(a.host)+'</b></td><td>'+a.port+'</td><td>'+esc(a.base_url+a.endpoint)+'</td><td>'+a.models.length+'</td><td>'+esc(new Date(a.first_seen).toLocaleString())+'</td><td><button class="btn" onclick="openAssetChat('+a.id+')">在线对话</button> <button class="btn secondary" onclick="deleteAsset('+a.id+')">删除</button><div class="detail">'+a.models.map(m=>'<span class="model">'+esc(m.id)+'</span>').join('')+'</div></td></tr>').join('');
+ }catch(e){alert(e.message)}
+}
+async function deleteAsset(id){
+ if(!confirm('确定从模型资产库删除该接口吗？'))return;
+ try{const r=await fetch('/api/assets/'+id,{method:'DELETE'}),d=await r.json();if(!r.ok)throw new Error(d.detail||'删除失败');loadAssets()}catch(e){alert(e.message)}
 }
 function closeChat(){$('chatMask').style.display='none'}
 function addChatBubble(role,content){const box=document.createElement('div');box.className='chat-msg '+role;box.textContent=content;$('chatMessages').appendChild(box);$('chatMessages').scrollTop=$('chatMessages').scrollHeight;return box}
@@ -540,6 +676,7 @@ async function sendChat(){
 $('chatInput').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();sendChat()}});
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function loadTasks(){try{const r=await fetch('/api/tasks'),a=await r.json();$('statTasks').textContent=a.length}catch(e){}}
+loadAssets();
 loadTasks();
 </script></body></html>
 """
