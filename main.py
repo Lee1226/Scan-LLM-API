@@ -819,6 +819,9 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 </div>
 <div class="content" id="embeddingView" style="display:none">
  <div class="heading"><div><h1>Embedding 模型评测</h1><div class="sub">覆盖语义相似度、Top-K 语义检索和批量性能测试，不再局限于两段文本比较。</div></div><button class="btn secondary" onclick="switchView('assets')">返回模型资产库</button></div>
+ <section class="panel"><div class="panel-head"><div class="panel-title">模型配置</div><span class="pill blue">MODEL</span></div>
+  <div class="test-config"><div><label>模型资产</label><select id="embeddingAsset" onchange="refreshEmbeddingModels()"></select></div><div><label>Embedding 模型</label><select id="embeddingModel"></select></div><div><label>API Key（可选）</label><input id="embeddingApiKey" type="password" autocomplete="off" placeholder="无需鉴权可留空"></div></div>
+ </section>
  <section class="panel" id="quickSimilarityPanel"><div class="panel-head"><div class="panel-title">快速相似度比较</div><span class="pill">QUICK COMPARE</span></div>
   <div class="sub" style="margin-bottom:14px">输入两段文本，快速查看语义接近程度。该功能保留原有的双文本比较方式，与下方综合评测相互独立。</div>
   <div class="test-config"><div><label>文本 A</label><textarea id="quickSimilarityTextA" style="width:100%;min-height:110px;resize:vertical;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit" placeholder="输入第一段文本">人工智能正在改变人们的生活方式。</textarea></div><div><label>文本 B</label><textarea id="quickSimilarityTextB" style="width:100%;min-height:110px;resize:vertical;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit" placeholder="输入第二段文本">AI 正在影响我们的日常生活。</textarea></div></div>
@@ -827,7 +830,6 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
   <div id="quickSimilarityResult" style="display:none;margin-top:16px"><div class="metric-row" id="quickSimilarityMetrics"></div><div class="sub" id="quickSimilarityUsage" style="margin-top:8px"></div><div class="test-result" id="quickSimilarityVectors"></div></div>
  </section>
  <section class="panel"><div class="panel-head"><div class="panel-title">综合评测工作台</div><span class="pill blue">EMBEDDING BENCHMARK</span></div>
-  <div class="test-config"><div><label>模型资产</label><select id="embeddingAsset" onchange="refreshEmbeddingModels()"></select></div><div><label>Embedding 模型</label><select id="embeddingModel"></select></div><div><label>API Key（可选）</label><input id="embeddingApiKey" type="password" autocomplete="off" placeholder="无需鉴权可留空"></div></div>
   <div style="margin-top:18px"><label>评测类型</label><select id="embeddingMode" onchange="switchEmbeddingMode()" style="width:100%;max-width:360px;border:1px solid #dce4ee;border-radius:7px;padding:10px;background:#fff"><option value="similarity">语义相似度 · 多文本矩阵</option><option value="retrieval">语义检索 · Top-K 排序</option><option value="performance">批量性能 · 吞吐与延迟</option></select></div>
   <div id="embeddingSimilarityPanel" style="margin-top:16px"><label>测试文本（每行一条，至少 2 条，最多 20 条）</label><textarea id="embeddingSimilarityTexts" style="width:100%;min-height:145px;resize:vertical;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit">人工智能正在改变人们的生活方式。
 AI 正在影响我们的日常生活。
