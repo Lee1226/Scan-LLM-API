@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 app = FastAPI(title="Scan LLM API", version="0.1.0", description="可视化网络端口与大模型 API 探测平台")
 
 TASKS: dict[str, dict[str, Any]] = {}
+TASK_RUNNERS: dict[str, asyncio.Task[None]] = {}
 DEFAULT_PATHS = ["/v1/models", "/models"]
 
 
@@ -173,7 +174,7 @@ async def run_scan(task_id: str, request: ScanRequest) -> None:
             raise ValueError(f"本次计划探测 {total:,} 个 IP/端口组合，超过上限 {MAX_PORT_PROBES:,}。请缩小端口范围或目标网段。")
         task.update(status="running", total=total, target_count=len(hosts),
                     started_at=datetime.now(timezone.utc).isoformat())
-        results = []
+        results = task["results"]
         # 固定数量 worker，避免大网段扫描时一次性创建海量协程。
         jobs = iter((host, port) for host in hosts for port in ports)
         sem = asyncio.Semaphore(request.concurrency)
@@ -205,6 +206,9 @@ async def run_scan(task_id: str, request: ScanRequest) -> None:
                 task["detected_apis"] = sum(1 for x in task["results"] if x.get("api", {}).get("detected"))
         task.update(status="completed", progress=100,
                     finished_at=datetime.now(timezone.utc).isoformat())
+    except asyncio.CancelledError:
+        task.update(status="stopped", finished_at=datetime.now(timezone.utc).isoformat())
+        raise
     except Exception as exc:
         task.update(status="failed", error=str(exc), finished_at=datetime.now(timezone.utc).isoformat())
 
@@ -234,8 +238,24 @@ async def create_scan(request: ScanRequest) -> dict[str, str]:
     TASKS[task_id] = {"id": task_id, "status": "queued", "progress": 0,
                       "total": 0, "open_ports": 0, "detected_apis": 0,
                       "results": [], "created_at": datetime.now(timezone.utc).isoformat()}
-    asyncio.create_task(run_scan(task_id, request))
+    TASK_RUNNERS[task_id] = asyncio.create_task(run_scan(task_id, request))
     return {"task_id": task_id}
+
+
+@app.post("/api/tasks/{task_id}/stop")
+async def stop_scan(task_id: str) -> dict[str, str]:
+    task = TASKS.get(task_id)
+    if not task:
+        raise HTTPException(404, "扫描任务不存在")
+    if task["status"] in {"completed", "failed", "stopped"}:
+        return {"task_id": task_id, "status": task["status"], "message": "任务已结束，无需停止"}
+    runner = TASK_RUNNERS.get(task_id)
+    if runner and not runner.done():
+        task["status"] = "stopping"
+        runner.cancel()
+        return {"task_id": task_id, "status": "stopping", "message": "已发送停止请求"}
+    task.update(status="stopped", finished_at=datetime.now(timezone.utc).isoformat())
+    return {"task_id": task_id, "status": "stopped", "message": "扫描已停止"}
 
 
 @app.get("/api/tasks")
@@ -292,7 +312,7 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 <div><label>结束端口</label><input id="portEnd" type="number" value="9000" min="1" max="65535"></div>
 <div><label>并发数</label><input id="concurrency" type="number" value="200" min="1" max="500"></div></div>
 <div class="sub" style="margin-top:10px;font-size:11px">支持单个 IP、CIDR（如 172.27.13.0/24）、通配符（如 172.27.13.xx / 172.27.*.*）和 IP 范围。单次最多 65,536 个地址、250,000 个 IP/端口组合。</div>
-<div class="actions"><button class="btn" id="startBtn" onclick="startScan()">开始扫描　→</button></div>
+<div class="actions" style="gap:10px"><button class="btn secondary" id="stopBtn" onclick="stopScan()" style="display:none;background:#fff0f0;color:#c43d3d">停止扫描</button><button class="btn" id="startBtn" onclick="startScan()">开始扫描　→</button></div>
 <div id="taskBox" style="display:none;margin-top:18px"><div style="display:flex;justify-content:space-between"><b id="taskStatus">正在扫描</b><span id="taskPercent">0%</span></div><div class="progress-wrap"><div class="progress" id="progress"></div></div><div class="sub" id="taskInfo" style="margin-top:8px;font-size:12px"></div></div></section>
 <section class="panel"><div class="panel-head"><div class="panel-title">扫描结果</div><span class="pill" id="resultCount">0 条记录</span></div>
 <div class="table-wrap"><table><thead><tr><th>目标地址</th><th>端口</th><th>服务识别</th><th>API 状态</th><th>模型数量</th><th>响应时间</th><th>详情</th></tr></thead><tbody id="results"><tr><td colspan="7" class="empty">尚无扫描结果，请先发起扫描</td></tr></tbody></table></div></section>
@@ -310,18 +330,27 @@ async function startScan(){
   const res=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hosts,port_start:start,port_end:end,concurrency:Number($('concurrency').value)})});
   const data=await res.json();if(!res.ok)throw new Error(data.detail||'创建任务失败');
   activeTask=data.task_id;$('taskBox').style.display='block';$('taskStatus').textContent='任务已创建';$('taskInfo').textContent='任务 ID：'+activeTask;
+  $('stopBtn').style.display='inline-block';$('startBtn').disabled=true;
   poll();
  }catch(e){alert(e.message);$('startBtn').disabled=false}
+}
+async function stopScan(){
+ if(!activeTask)return;
+ $('stopBtn').disabled=true;$('taskStatus').textContent='正在停止…';
+ try{
+  const r=await fetch('/api/tasks/'+activeTask+'/stop',{method:'POST'}),data=await r.json();
+  if(!r.ok)throw new Error(data.detail||'停止请求失败');
+ }catch(e){alert(e.message);$('stopBtn').disabled=false}
 }
 async function poll(){
  if(!activeTask)return;
  try{
   const r=await fetch('/api/tasks/'+activeTask),t=await r.json();
   $('progress').style.width=t.progress+'%';$('taskPercent').textContent=t.progress+'%';
-  $('taskStatus').textContent=({queued:'等待执行',running:'正在扫描端口',identifying:'正在识别模型接口',completed:'扫描完成',failed:'扫描失败'})[t.status]||t.status;
+  $('taskStatus').textContent=({queued:'等待执行',running:'正在扫描端口',identifying:'正在识别模型接口',stopping:'正在停止扫描',stopped:'已停止扫描',completed:'扫描完成',failed:'扫描失败'})[t.status]||t.status;
   $('taskInfo').textContent='目标 '+(t.target_count||'—')+' 个 IP · 已发现 '+t.open_ports+' 个开放端口 · '+t.detected_apis+' 个模型 API'+(t.error?' · '+t.error:'');
   if(t.results)renderResults(t.results);
-  if(['completed','failed'].includes(t.status)){$('startBtn').disabled=false;activeTask=null;return}
+  if(['completed','failed','stopped'].includes(t.status)){$('startBtn').disabled=false;$('stopBtn').style.display='none';$('stopBtn').disabled=false;activeTask=null;return}
  }catch(e){console.error(e)}
  pollTimer=setTimeout(poll,700);
 }
