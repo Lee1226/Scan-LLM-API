@@ -659,7 +659,7 @@ async function loadAssets(){
   window.modelAssets=assets;$('assetCount').textContent=assets.length;$('assetListCount').textContent=assets.length+' 条资产';
   $('assetModelCount').textContent=assets.reduce((n,a)=>n+a.models.length,0);
   if(!assets.length){$('assetRows').innerHTML='<tr><td colspan="6" class="empty">暂无模型资产，扫描发现模型 API 后会自动收录。</td></tr>';return}
-  $('assetRows').innerHTML=assets.map(a=>'<tr><td><b>'+esc(a.host)+'</b></td><td>'+a.port+'</td><td>'+esc(a.base_url+a.endpoint)+'</td><td>'+a.models.length+'</td><td>'+esc(new Date(a.first_seen).toLocaleString())+'</td><td><button class="btn" onclick="openAssetChat('+a.id+')">在线对话</button> <button class="btn secondary" onclick="deleteAsset('+a.id+')">删除</button><div class="detail">'+a.models.map(m=>'<span class="model">'+esc(m.id)+'</span>').join('')+'</div></td></tr>').join('');
+  $('assetRows').innerHTML=assets.map(a=>'<tr><td><b>'+esc(a.host)+'</b></td><td>'+a.port+'</td><td>'+esc(a.base_url+a.endpoint)+'</td><td>'+a.models.length+'</td><td>'+esc(new Date(a.first_seen).toLocaleString())+'</td><td>'+(a.models.length?'<button class="btn" onclick="openAssetChat('+a.id+')">在线对话</button>':'<span class="sub">暂无模型 ID</span>')+' <button class="btn secondary" onclick="deleteAsset('+a.id+')">删除</button><div class="detail">'+a.models.map(m=>'<span class="model">'+esc(m.id)+'</span>').join('')+'</div></td></tr>').join('');
  }catch(e){alert(e.message)}
 }
 async function deleteAsset(id){
