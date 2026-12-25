@@ -1,0 +1,253 @@
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import socket
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
+
+app = FastAPI(title="Scan LLM API", version="0.1.0", description="可视化网络端口与大模型 API 探测平台")
+
+TASKS: dict[str, dict[str, Any]] = {}
+DEFAULT_PATHS = ["/v1/models", "/models"]
+
+
+class ScanRequest(BaseModel):
+    hosts: list[str] = Field(min_length=1, max_length=64)
+    port_start: int = Field(default=8000, ge=1, le=65535)
+    port_end: int = Field(default=9000, ge=1, le=65535)
+    timeout: float = Field(default=0.35, ge=0.1, le=3.0)
+    concurrency: int = Field(default=200, ge=1, le=500)
+
+
+def validate_host(value: str) -> str:
+    value = value.strip()
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError as exc:
+        raise ValueError(f"目前仅支持 IP 地址，不支持主机名：{value}") from exc
+    if not (ip.is_private or ip.is_loopback or ip.is_link_local):
+        raise ValueError(f"为避免误扫公网目标，仅允许内网、回环或链路本地 IP：{value}")
+    return str(ip)
+
+
+async def probe_port(host: str, port: int, timeout: float, sem: asyncio.Semaphore) -> dict[str, Any] | None:
+    async with sem:
+        started = time.perf_counter()
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return {
+                "host": host, "port": port, "state": "open",
+                "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+                "service": "HTTP API 待识别",
+            }
+        except (OSError, asyncio.TimeoutError):
+            return None
+
+
+async def inspect_models(client: httpx.AsyncClient, host: str, port: int) -> dict[str, Any]:
+    candidates = [f"http://{host}:{port}", f"https://{host}:{port}"]
+    errors = []
+    for base in candidates:
+        for path in DEFAULT_PATHS:
+            url = base + path
+            started = time.perf_counter()
+            try:
+                response = await client.get(url)
+                elapsed = round((time.perf_counter() - started) * 1000, 2)
+                if response.status_code == 200:
+                    try:
+                        payload = response.json()
+                    except ValueError:
+                        payload = {}
+                    data = payload.get("data", []) if isinstance(payload, dict) else []
+                    models = [
+                        {"id": item.get("id", str(item)) if isinstance(item, dict) else str(item),
+                         "owned_by": item.get("owned_by", "") if isinstance(item, dict) else ""}
+                        for item in data
+                    ]
+                    return {"detected": True, "base_url": base, "endpoint": path,
+                            "status_code": response.status_code, "latency_ms": elapsed,
+                            "models": models, "model_count": len(models), "error": ""}
+                errors.append(f"{path}: HTTP {response.status_code}")
+            except (httpx.HTTPError, ValueError) as exc:
+                errors.append(f"{base}{path}: {str(exc)[:120]}")
+    return {"detected": False, "base_url": "", "endpoint": "", "status_code": None,
+            "latency_ms": None, "models": [], "model_count": 0, "error": "; ".join(errors[-4:])}
+
+
+async def run_scan(task_id: str, request: ScanRequest) -> None:
+    task = TASKS[task_id]
+    try:
+        hosts = list(dict.fromkeys(validate_host(h) for h in request.hosts))
+        if request.port_start > request.port_end:
+            raise ValueError("起始端口不能大于结束端口")
+        total = len(hosts) * (request.port_end - request.port_start + 1)
+        task.update(status="running", total=total, started_at=datetime.now(timezone.utc).isoformat())
+        sem = asyncio.Semaphore(request.concurrency)
+        results = []
+        jobs = [probe_port(host, port, request.timeout, sem)
+                for host in hosts for port in range(request.port_start, request.port_end + 1)]
+        done = 0
+        for future in asyncio.as_completed(jobs):
+            result = await future
+            done += 1
+            task["progress"] = round(done / total * 100, 1)
+            if result:
+                results.append(result)
+                task["open_ports"] = len(results)
+        task["results"] = sorted(results, key=lambda x: (x["host"], x["port"]))
+        task["status"] = "identifying"
+        async with httpx.AsyncClient(timeout=2.5, follow_redirects=False, verify=False) as client:
+            for item in task["results"]:
+                item["api"] = await inspect_models(client, item["host"], item["port"])
+                item["service"] = "OpenAI Compatible API" if item["api"]["detected"] else "开放端口"
+                task["detected_apis"] = sum(1 for x in task["results"] if x.get("api", {}).get("detected"))
+        task.update(status="completed", progress=100,
+                    finished_at=datetime.now(timezone.utc).isoformat())
+    except Exception as exc:
+        task.update(status="failed", error=str(exc), finished_at=datetime.now(timezone.utc).isoformat())
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index() -> str:
+    return INDEX_HTML
+
+
+@app.get("/api/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok", "service": "Scan LLM API"}
+
+
+@app.post("/api/scan")
+async def create_scan(request: ScanRequest) -> dict[str, str]:
+    if request.port_start > request.port_end:
+        raise HTTPException(400, "起始端口不能大于结束端口")
+    try:
+        for host in request.hosts:
+            validate_host(host)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    task_id = uuid.uuid4().hex[:12]
+    TASKS[task_id] = {"id": task_id, "status": "queued", "progress": 0,
+                      "total": 0, "open_ports": 0, "detected_apis": 0,
+                      "results": [], "created_at": datetime.now(timezone.utc).isoformat()}
+    asyncio.create_task(run_scan(task_id, request))
+    return {"task_id": task_id}
+
+
+@app.get("/api/tasks")
+async def list_tasks() -> list[dict[str, Any]]:
+    return [{k: v for k, v in task.items() if k != "results"}
+            for task in sorted(TASKS.values(), key=lambda x: x["created_at"], reverse=True)]
+
+
+@app.get("/api/tasks/{task_id}")
+async def get_task(task_id: str) -> dict[str, Any]:
+    task = TASKS.get(task_id)
+    if not task:
+        raise HTTPException(404, "扫描任务不存在")
+    return task
+
+
+INDEX_HTML = r"""
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scan LLM API · 模型接口探测平台</title>
+<style>
+:root{--bg:#f4f7fb;--panel:#fff;--ink:#17243a;--muted:#7b8798;--line:#e7edf4;--blue:#2463eb;--green:#16a36a;--orange:#e99a26;--shadow:0 8px 28px #1b35500b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 Inter,"Segoe UI","Microsoft YaHei",sans-serif}
+.app{display:flex;min-height:100vh}.sidebar{width:236px;background:#fff;border-right:1px solid var(--line);padding:25px 16px;flex-shrink:0}
+.brand{display:flex;align-items:center;gap:11px;padding:0 9px 30px;font-size:17px;font-weight:750}.logo{width:35px;height:35px;border-radius:10px;background:linear-gradient(145deg,#3479f6,#1749bc);display:grid;place-items:center;color:#fff;font-size:18px}
+.nav-label{font-size:11px;color:#a1abba;padding:12px 12px 8px;letter-spacing:1px}.nav{padding:11px 13px;border-radius:8px;color:#68768a;margin:4px 0;cursor:pointer;display:flex;gap:12px;align-items:center}.nav.active{background:#edf3ff;color:#245fe0;font-weight:650}.nav:hover{background:#f3f6fa}
+.main{min-width:0;flex:1}.top{height:70px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 34px}.crumb{color:#8b96a6}.status{color:#159b65;background:#eaf8f1;border-radius:20px;padding:6px 11px;font-size:12px}
+.content{padding:30px 34px;max-width:1500px;margin:auto}.heading{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:24px}.heading h1{font-size:24px;margin:0 0 5px}.sub{color:var(--muted)}
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-bottom:22px}.card,.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow)}.stat{padding:19px 21px}.stat .label{color:var(--muted);font-size:12px}.stat .value{font-size:27px;font-weight:720;margin-top:8px}.stat .hint{font-size:11px;color:#a0aaba;margin-top:2px}
+.panel{padding:22px;margin-bottom:20px}.panel-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px}.panel-title{font-weight:700;font-size:15px}.form-grid{display:grid;grid-template-columns:2fr 1fr 1fr 1fr;gap:13px;align-items:end}
+label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:100%;border:1px solid #dce4ee;border-radius:7px;padding:10px 11px;outline:none;color:var(--ink);background:#fff}input:focus{border-color:#6d9af6;box-shadow:0 0 0 3px #2463eb14}
+.btn{border:0;border-radius:7px;background:var(--blue);color:white;padding:10px 17px;font-weight:650;cursor:pointer}.btn:hover{background:#174fc9}.btn:disabled{opacity:.55;cursor:wait}.btn.secondary{background:#edf3ff;color:#245fe0}
+.actions{display:flex;justify-content:flex-end;margin-top:16px}.progress-wrap{height:7px;background:#edf1f6;border-radius:8px;overflow:hidden;margin-top:10px}.progress{height:100%;background:#3478f6;width:0%;transition:width .25s}
+.table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}th{text-align:left;color:#8995a5;font-size:11px;font-weight:600;background:#fafbfd}td,th{padding:13px 12px;border-bottom:1px solid #edf1f5}td{font-size:12px}.pill{padding:4px 8px;border-radius:20px;font-size:11px;background:#edf2f8;color:#66758a}.pill.green{background:#e9f8f0;color:#13945e}.pill.blue{background:#edf3ff;color:#2863db}.empty{text-align:center;color:#9aa5b3;padding:38px}
+.detail{background:#f8faff;border:1px solid #e6edf8;border-radius:8px;padding:12px;margin-top:8px;white-space:normal;min-width:250px}.model{display:inline-block;background:#eaf1ff;color:#285dca;padding:3px 8px;border-radius:5px;margin:3px;font-size:11px}
+@media(max-width:1000px){.sidebar{width:190px}.cards{grid-template-columns:repeat(2,1fr)}.form-grid{grid-template-columns:1fr 1fr}}@media(max-width:650px){.sidebar{display:none}.content{padding:20px 14px}.top{padding:0 16px}.cards{gap:9px}.stat{padding:14px}.form-grid{grid-template-columns:1fr}}
+</style></head>
+<body><div class="app">
+<aside class="sidebar"><div class="brand"><div class="logo">⌕</div>Scan LLM API</div>
+<div class="nav-label">工作台</div><div class="nav active">▦　总览仪表盘</div><div class="nav">◎　网络与端口扫描</div><div class="nav">⌘　模型接口探测</div><div class="nav">◇　多模态能力检测</div>
+<div class="nav-label">数据管理</div><div class="nav">▤　探测记录</div><div style="margin:35px 10px 0;color:#a0aaba;font-size:11px">FASTAPI · LOCAL WEB TOOL</div></aside>
+<main class="main"><header class="top"><div class="crumb">工作台　/　总览仪表盘</div><div class="status">● 服务运行中</div></header>
+<div class="content"><div class="heading"><div><h1>模型接口探测总览</h1><div class="sub">扫描内网服务端口，自动发现并识别 OpenAI 兼容模型 API。</div></div></div>
+<section class="cards">
+<div class="card stat"><div class="label">扫描任务</div><div class="value" id="statTasks">0</div><div class="hint">累计创建任务</div></div>
+<div class="card stat"><div class="label">发现开放端口</div><div class="value" id="statPorts">0</div><div class="hint">当前页面任务结果</div></div>
+<div class="card stat"><div class="label">模型 API 服务</div><div class="value" id="statApis">0</div><div class="hint">成功响应模型列表接口</div></div>
+<div class="card stat"><div class="label">发现模型</div><div class="value" id="statModels">0</div><div class="hint">从 /v1/models 获取</div></div></section>
+<section class="panel"><div class="panel-head"><div class="panel-title">发起网络扫描</div><span class="pill blue">TCP PORT SCAN</span></div>
+<div class="form-grid"><div><label>目标 IP（多个地址用逗号分隔）</label><input id="hosts" placeholder="例如：192.168.1.10, 192.168.1.11"></div>
+<div><label>起始端口</label><input id="portStart" type="number" value="8000" min="1" max="65535"></div>
+<div><label>结束端口</label><input id="portEnd" type="number" value="9000" min="1" max="65535"></div>
+<div><label>并发数</label><input id="concurrency" type="number" value="200" min="1" max="500"></div></div>
+<div class="actions"><button class="btn" id="startBtn" onclick="startScan()">开始扫描　→</button></div>
+<div id="taskBox" style="display:none;margin-top:18px"><div style="display:flex;justify-content:space-between"><b id="taskStatus">正在扫描</b><span id="taskPercent">0%</span></div><div class="progress-wrap"><div class="progress" id="progress"></div></div><div class="sub" id="taskInfo" style="margin-top:8px;font-size:12px"></div></div></section>
+<section class="panel"><div class="panel-head"><div class="panel-title">扫描结果</div><span class="pill" id="resultCount">0 条记录</span></div>
+<div class="table-wrap"><table><thead><tr><th>目标地址</th><th>端口</th><th>服务识别</th><th>API 状态</th><th>模型数量</th><th>响应时间</th><th>详情</th></tr></thead><tbody id="results"><tr><td colspan="7" class="empty">尚无扫描结果，请先发起扫描</td></tr></tbody></table></div></section>
+</div></main></div>
+<script>
+let activeTask=null,pollTimer=null;
+const $=id=>document.getElementById(id);
+async function startScan(){
+ const hosts=$('hosts').value.split(',').map(x=>x.trim()).filter(Boolean);
+ if(!hosts.length){alert('请填写至少一个目标 IP 地址');return}
+ const start=Number($('portStart').value),end=Number($('portEnd').value);
+ if(start>end){alert('起始端口不能大于结束端口');return}
+ $('startBtn').disabled=true;
+ try{
+  const res=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hosts,port_start:start,port_end:end,concurrency:Number($('concurrency').value)})});
+  const data=await res.json();if(!res.ok)throw new Error(data.detail||'创建任务失败');
+  activeTask=data.task_id;$('taskBox').style.display='block';$('taskStatus').textContent='任务已创建';$('taskInfo').textContent='任务 ID：'+activeTask;
+  poll();
+ }catch(e){alert(e.message);$('startBtn').disabled=false}
+}
+async function poll(){
+ if(!activeTask)return;
+ try{
+  const r=await fetch('/api/tasks/'+activeTask),t=await r.json();
+  $('progress').style.width=t.progress+'%';$('taskPercent').textContent=t.progress+'%';
+  $('taskStatus').textContent=({queued:'等待执行',running:'正在扫描端口',identifying:'正在识别模型接口',completed:'扫描完成',failed:'扫描失败'})[t.status]||t.status;
+  $('taskInfo').textContent='已发现 '+t.open_ports+' 个开放端口 · '+t.detected_apis+' 个模型 API'+(t.error?' · '+t.error:'');
+  if(t.results)renderResults(t.results);
+  if(['completed','failed'].includes(t.status)){$('startBtn').disabled=false;activeTask=null;return}
+ }catch(e){console.error(e)}
+ pollTimer=setTimeout(poll,700);
+}
+function renderResults(rows){
+ $('resultCount').textContent=rows.length+' 条记录';
+ $('statPorts').textContent=rows.length;
+ $('statApis').textContent=rows.filter(x=>x.api&&x.api.detected).length;
+ $('statModels').textContent=rows.reduce((n,x)=>n+(x.api?.model_count||0),0);
+ if(!rows.length){$('results').innerHTML='<tr><td colspan="7" class="empty">扫描完成，未发现开放端口</td></tr>';return}
+ $('results').innerHTML=rows.map((x,i)=>{const a=x.api||{},ok=a.detected;
+ const models=(a.models||[]).map(m=>'<span class="model">'+esc(m.id)+'</span>').join('')||'—';
+ return '<tr><td><b>'+esc(x.host)+'</b></td><td>'+x.port+'</td><td>'+esc(x.service)+'</td><td><span class="pill '+(ok?'green':'')+'">'+(ok?'已识别':'未识别')+'</span></td><td>'+(a.model_count||0)+'</td><td>'+(a.latency_ms??'—')+(a.latency_ms?' ms':'')+'</td><td><button class="btn secondary" onclick="toggleDetail('+i+')">查看</button><div id="detail'+i+'" style="display:none"><div class="detail"><b>接口地址：</b>'+esc(a.base_url||'—')+'<br><b>接口路径：</b>'+esc(a.endpoint||'—')+'<br><b>模型：</b>'+models+'<br><b>说明：</b>'+esc(a.error||'接口响应正常')+'</div></div></td></tr>'}).join('');
+ window.currentRows=rows;
+}
+function toggleDetail(i){const el=$('detail'+i);el.style.display=el.style.display==='none'?'block':'none'}
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+async function loadTasks(){try{const r=await fetch('/api/tasks'),a=await r.json();$('statTasks').textContent=a.length}catch(e){}}
+loadTasks();
+</script></body></html>
+"""
