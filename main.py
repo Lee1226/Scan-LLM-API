@@ -684,7 +684,7 @@ async function sendChat(){
   if(buffer.trim())parseChatFrame(buffer,assistantBubble);
   if(!assistantBubble.textContent)assistantBubble.textContent='（模型未返回文本内容）';
   chatMessages[chatMessages.length-1].content=assistantBubble.textContent;
- }catch(e){assistantBubble.className='chat-msg error';assistantBubble.textContent=e.message;chatMessages.pop()}
+ }catch(e){assistantBubble.className='chat-msg error';assistantBubble.textContent=e.message;chatMessages.pop();chatMessages.pop()}
  finally{send.disabled=false;input.disabled=false;input.focus()}
 }
 $('chatInput').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();sendChat()}});
