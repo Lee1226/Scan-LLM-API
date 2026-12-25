@@ -253,6 +253,11 @@ async def stop_scan(task_id: str) -> dict[str, str]:
     if runner and not runner.done():
         task["status"] = "stopping"
         runner.cancel()
+        # 即使任务协程尚未开始执行、无法进入 CancelledError 处理分支，也确保最终状态落为 stopped。
+        def finalize_stopped(_: asyncio.Task[None]) -> None:
+            if task.get("status") == "stopping":
+                task.update(status="stopped", finished_at=datetime.now(timezone.utc).isoformat())
+        runner.add_done_callback(finalize_stopped)
         return {"task_id": task_id, "status": "stopping", "message": "已发送停止请求"}
     task.update(status="stopped", finished_at=datetime.now(timezone.utc).isoformat())
     return {"task_id": task_id, "status": "stopped", "message": "扫描已停止"}
