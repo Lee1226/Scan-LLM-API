@@ -315,7 +315,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                             continue
                         data = line[5:].strip()
                         if data == "[DONE]":
-                            yield "data: {\\"type\\":\\"done\\"}\\n\\n"
+                            yield "data: " + json.dumps({"type": "done"}) + "\n\n"
                             return
                         try:
                             chunk = json.loads(data)
@@ -329,7 +329,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                         if isinstance(content, str) and content:
                             event = json.dumps({"type": "delta", "content": content}, ensure_ascii=False)
                             yield "data: " + event + "\\n\\n"
-                    yield "data: {\\"type\\":\\"done\\"}\\n\\n"
+                    yield "data: " + json.dumps({"type": "done"}) + "\n\n"
         except httpx.TimeoutException:
             yield "data: " + json.dumps({"type": "error", "message": "模型响应超时，请检查服务状态或稍后重试"}, ensure_ascii=False) + "\\n\\n"
         except httpx.HTTPError as exc:
@@ -483,6 +483,7 @@ async function poll(){
  pollTimer=setTimeout(poll,700);
 }
 function renderResults(rows){
+ rows.forEach(x=>x._task_id=activeTask);
  $('resultCount').textContent=rows.length+' 条记录';
  $('statPorts').textContent=rows.length;
  $('statApis').textContent=rows.filter(x=>x.api&&x.api.detected).length;
@@ -497,7 +498,7 @@ function toggleDetail(i){const el=$('detail'+i);el.style.display=el.style.displa
 let chatTarget=null,chatMessages=[];
 function openChat(i){
  const row=(window.currentRows||[])[i],api=row&&row.api;if(!row||!api||!api.detected||!api.models||!api.models.length)return;
- chatTarget={task_id:activeTask,host:row.host,port:row.port};
+ chatTarget={task_id:row._task_id||activeTask,host:row.host,port:row.port};
  if(!chatTarget.task_id){alert('当前扫描任务上下文已失效，请重新扫描后再发起对话');return}
  $('chatModel').innerHTML=api.models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.id)+'</option>').join('');
  $('chatMeta').textContent=row.host+':'+row.port+' · '+(api.base_url||'');$('chatApiKey').value='';chatMessages=[];$('chatMessages').innerHTML='<div class="sub" style="text-align:center;margin:auto">向模型发送第一条消息，开始对话。</div>';
