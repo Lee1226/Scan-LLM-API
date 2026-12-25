@@ -19,23 +19,94 @@ TASKS: dict[str, dict[str, Any]] = {}
 DEFAULT_PATHS = ["/v1/models", "/models"]
 
 
+MAX_SCAN_ADDRESSES = 65536
+MAX_PORT_PROBES = 250000
+
+
 class ScanRequest(BaseModel):
-    hosts: list[str] = Field(min_length=1, max_length=64)
+    # 每项可为单 IP、CIDR、IPv4 通配符（如 172.27.13.xx）或起止范围。
+    hosts: list[str] = Field(min_length=1, max_length=128)
     port_start: int = Field(default=8000, ge=1, le=65535)
     port_end: int = Field(default=9000, ge=1, le=65535)
     timeout: float = Field(default=0.35, ge=0.1, le=3.0)
     concurrency: int = Field(default=200, ge=1, le=500)
 
 
-def validate_host(value: str) -> str:
-    value = value.strip()
+def validate_ip(value: str) -> str:
     try:
         ip = ipaddress.ip_address(value)
     except ValueError as exc:
-        raise ValueError(f"目前仅支持 IP 地址，不支持主机名：{value}") from exc
+        raise ValueError(f"无效的 IP 地址：{value}") from exc
     if not (ip.is_private or ip.is_loopback or ip.is_link_local):
         raise ValueError(f"为避免误扫公网目标，仅允许内网、回环或链路本地 IP：{value}")
     return str(ip)
+
+
+def expand_targets(values: list[str]) -> list[str]:
+    targets: set[str] = set()
+    for raw in values:
+        token = raw.strip()
+        if not token:
+            continue
+        # 支持 172.27.*.*、172.27.xx.xx 等 IPv4 通配符写法。
+        if "*" in token or any(part.lower() in {"x", "xx"} for part in token.split(".")):
+            parts = token.split(".")
+            if len(parts) != 4:
+                raise ValueError(f"IPv4 通配符格式应为四段，例如 172.27.13.xx：{token}")
+            octets = []
+            for part in parts:
+                if part == "*" or part.lower() in {"x", "xx"}:
+                    octets.append(range(256))
+                else:
+                    try:
+                        number = int(part)
+                    except ValueError as exc:
+                        raise ValueError(f"无效的通配符 IP：{token}") from exc
+                    if not 0 <= number <= 255:
+                        raise ValueError(f"IP 地址段必须在 0～255 之间：{token}")
+                    octets.append((number,))
+            count = 1
+            for octet in octets:
+                count *= len(octet)
+            if len(targets) + count > MAX_SCAN_ADDRESSES:
+                raise ValueError(f"目标地址超过单次扫描上限 {MAX_SCAN_ADDRESSES} 个，请缩小网段，例如将 172.27.xx.xx 改为 172.27.13.xx")
+            for a in octets[0]:
+                for b in octets[1]:
+                    for c in octets[2]:
+                        for d in octets[3]:
+                            targets.add(validate_ip(f"{a}.{b}.{c}.{d}"))
+        elif "/" in token:
+            try:
+                network = ipaddress.ip_network(token, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"无效的 CIDR 网段：{token}") from exc
+            if network.version != 4:
+                raise ValueError("目前网段扫描仅支持 IPv4")
+            if network.num_addresses > MAX_SCAN_ADDRESSES:
+                raise ValueError(f"网段地址数超过单次扫描上限 {MAX_SCAN_ADDRESSES}：{token}")
+            for ip in network.hosts():
+                targets.add(validate_ip(str(ip)))
+        elif "-" in token:
+            left, sep, right = token.partition("-")
+            try:
+                start_ip = ipaddress.IPv4Address(left.strip())
+                end_ip = ipaddress.IPv4Address(right.strip())
+            except ValueError as exc:
+                raise ValueError(f"IP 范围格式错误，请使用 172.27.13.1-172.27.13.254：{token}") from exc
+            if int(end_ip) < int(start_ip):
+                raise ValueError(f"IP 范围结束地址不能小于起始地址：{token}")
+            count = int(end_ip) - int(start_ip) + 1
+            if len(targets) + count > MAX_SCAN_ADDRESSES:
+                raise ValueError(f"目标地址超过单次扫描上限 {MAX_SCAN_ADDRESSES} 个")
+            for number in range(int(start_ip), int(end_ip) + 1):
+                targets.add(validate_ip(str(ipaddress.IPv4Address(number))))
+        else:
+            targets.add(validate_ip(token))
+        if len(targets) > MAX_SCAN_ADDRESSES:
+            raise ValueError(f"目标地址超过单次扫描上限 {MAX_SCAN_ADDRESSES} 个")
+    if not targets:
+        raise ValueError("请填写有效的目标 IP、IP 范围或网段")
+    return sorted(targets, key=lambda item: tuple(int(x) for x in item.split(".")))
 
 
 async def probe_port(host: str, port: int, timeout: float, sem: asyncio.Semaphore) -> dict[str, Any] | None:
@@ -91,23 +162,37 @@ async def inspect_models(client: httpx.AsyncClient, host: str, port: int) -> dic
 async def run_scan(task_id: str, request: ScanRequest) -> None:
     task = TASKS[task_id]
     try:
-        hosts = list(dict.fromkeys(validate_host(h) for h in request.hosts))
+        hosts = expand_targets(request.hosts)
         if request.port_start > request.port_end:
             raise ValueError("起始端口不能大于结束端口")
-        total = len(hosts) * (request.port_end - request.port_start + 1)
-        task.update(status="running", total=total, started_at=datetime.now(timezone.utc).isoformat())
-        sem = asyncio.Semaphore(request.concurrency)
+        ports = range(request.port_start, request.port_end + 1)
+        total = len(hosts) * len(ports)
+        if total > MAX_PORT_PROBES:
+            raise ValueError(f"本次计划探测 {total:,} 个 IP/端口组合，超过上限 {MAX_PORT_PROBES:,}。请缩小端口范围或目标网段。")
+        task.update(status="running", total=total, target_count=len(hosts),
+                    started_at=datetime.now(timezone.utc).isoformat())
         results = []
-        jobs = [probe_port(host, port, request.timeout, sem)
-                for host in hosts for port in range(request.port_start, request.port_end + 1)]
+        # 固定数量 worker，避免大网段扫描时一次性创建海量协程。
+        jobs = iter((host, port) for host in hosts for port in ports)
+        progress_lock = asyncio.Lock()
         done = 0
-        for future in asyncio.as_completed(jobs):
-            result = await future
-            done += 1
-            task["progress"] = round(done / total * 100, 1)
-            if result:
-                results.append(result)
-                task["open_ports"] = len(results)
+
+        async def worker() -> None:
+            nonlocal done
+            while True:
+                try:
+                    host, port = next(jobs)
+                except StopIteration:
+                    return
+                result = await probe_port(host, port, request.timeout, asyncio.Semaphore(1))
+                async with progress_lock:
+                    done += 1
+                    task["progress"] = round(done / total * 100, 1)
+                    if result:
+                        results.append(result)
+                        task["open_ports"] = len(results)
+
+        await asyncio.gather(*(worker() for _ in range(min(request.concurrency, total))))
         task["results"] = sorted(results, key=lambda x: (x["host"], x["port"]))
         task["status"] = "identifying"
         async with httpx.AsyncClient(timeout=2.5, follow_redirects=False, verify=False) as client:
@@ -136,8 +221,10 @@ async def create_scan(request: ScanRequest) -> dict[str, str]:
     if request.port_start > request.port_end:
         raise HTTPException(400, "起始端口不能大于结束端口")
     try:
-        for host in request.hosts:
-            validate_host(host)
+        hosts = expand_targets(request.hosts)
+        probe_count = len(hosts) * (request.port_end - request.port_start + 1)
+        if probe_count > MAX_PORT_PROBES:
+            raise ValueError(f"本次计划探测 {probe_count:,} 个 IP/端口组合，超过上限 {MAX_PORT_PROBES:,}。请缩小端口范围或目标网段。")
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     task_id = uuid.uuid4().hex[:12]
@@ -197,10 +284,11 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 <div class="card stat"><div class="label">模型 API 服务</div><div class="value" id="statApis">0</div><div class="hint">成功响应模型列表接口</div></div>
 <div class="card stat"><div class="label">发现模型</div><div class="value" id="statModels">0</div><div class="hint">从 /v1/models 获取</div></div></section>
 <section class="panel"><div class="panel-head"><div class="panel-title">发起网络扫描</div><span class="pill blue">TCP PORT SCAN</span></div>
-<div class="form-grid"><div><label>目标 IP（多个地址用逗号分隔）</label><input id="hosts" placeholder="例如：192.168.1.10, 192.168.1.11"></div>
+<div class="form-grid"><div><label>目标 IP / 网段（支持多个，逗号或换行分隔）</label><input id="hosts" placeholder="单 IP：172.27.13.54；网段：172.27.13.0/24；通配符：172.27.13.xx"></div>
 <div><label>起始端口</label><input id="portStart" type="number" value="8000" min="1" max="65535"></div>
 <div><label>结束端口</label><input id="portEnd" type="number" value="9000" min="1" max="65535"></div>
 <div><label>并发数</label><input id="concurrency" type="number" value="200" min="1" max="500"></div></div>
+<div class="sub" style="margin-top:10px;font-size:11px">支持单个 IP、CIDR（如 172.27.13.0/24）、通配符（如 172.27.13.xx / 172.27.*.*）和 IP 范围。单次最多 65,536 个地址、250,000 个 IP/端口组合。</div>
 <div class="actions"><button class="btn" id="startBtn" onclick="startScan()">开始扫描　→</button></div>
 <div id="taskBox" style="display:none;margin-top:18px"><div style="display:flex;justify-content:space-between"><b id="taskStatus">正在扫描</b><span id="taskPercent">0%</span></div><div class="progress-wrap"><div class="progress" id="progress"></div></div><div class="sub" id="taskInfo" style="margin-top:8px;font-size:12px"></div></div></section>
 <section class="panel"><div class="panel-head"><div class="panel-title">扫描结果</div><span class="pill" id="resultCount">0 条记录</span></div>
@@ -210,7 +298,7 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 let activeTask=null,pollTimer=null;
 const $=id=>document.getElementById(id);
 async function startScan(){
- const hosts=$('hosts').value.split(',').map(x=>x.trim()).filter(Boolean);
+ const hosts=$('hosts').value.split(/[，,\\n\\r]+/).map(x=>x.trim()).filter(Boolean);
  if(!hosts.length){alert('请填写至少一个目标 IP 地址');return}
  const start=Number($('portStart').value),end=Number($('portEnd').value);
  if(start>end){alert('起始端口不能大于结束端口');return}
@@ -228,7 +316,7 @@ async function poll(){
   const r=await fetch('/api/tasks/'+activeTask),t=await r.json();
   $('progress').style.width=t.progress+'%';$('taskPercent').textContent=t.progress+'%';
   $('taskStatus').textContent=({queued:'等待执行',running:'正在扫描端口',identifying:'正在识别模型接口',completed:'扫描完成',failed:'扫描失败'})[t.status]||t.status;
-  $('taskInfo').textContent='已发现 '+t.open_ports+' 个开放端口 · '+t.detected_apis+' 个模型 API'+(t.error?' · '+t.error:'');
+  $('taskInfo').textContent='目标 '+(t.target_count||'—')+' 个 IP · 已发现 '+t.open_ports+' 个开放端口 · '+t.detected_apis+' 个模型 API'+(t.error?' · '+t.error:'');
   if(t.results)renderResults(t.results);
   if(['completed','failed'].includes(t.status)){$('startBtn').disabled=false;activeTask=null;return}
  }catch(e){console.error(e)}
