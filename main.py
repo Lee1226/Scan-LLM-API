@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import socket
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="Scan LLM API", version="0.1.0", description="可视化网络端口与大模型 API 探测平台")
@@ -22,6 +23,20 @@ DEFAULT_PATHS = ["/v1/models", "/models"]
 
 MAX_SCAN_ADDRESSES = 65536
 MAX_PORT_PROBES = 1000000
+
+
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant", "system"]
+    content: str = Field(min_length=1, max_length=20000)
+
+
+class ChatRequest(BaseModel):
+    task_id: str = Field(min_length=1, max_length=64)
+    host: str = Field(min_length=1, max_length=64)
+    port: int = Field(ge=1, le=65535)
+    model: str = Field(min_length=1, max_length=512)
+    messages: list[ChatMessage] = Field(min_length=1, max_length=40)
+    api_key: str | None = Field(default=None, max_length=4096)
 
 
 class ScanRequest(BaseModel):
@@ -255,6 +270,77 @@ async def index() -> str:
     return INDEX_HTML
 
 
+@app.post("/api/chat/stream")
+async def chat_stream(request: ChatRequest) -> StreamingResponse:
+    """仅允许调用当前进程扫描结果中已识别的模型接口。"""
+    task = TASKS.get(request.task_id)
+    if not task:
+        raise HTTPException(404, "扫描任务不存在或服务重启后任务记录已失效，请重新扫描")
+
+    target = next((item for item in task.get("results", [])
+                   if item.get("host") == request.host and item.get("port") == request.port), None)
+    if not target or not target.get("api", {}).get("detected"):
+        raise HTTPException(404, "该地址不是本次扫描中已识别的模型 API")
+
+    api = target["api"]
+    available_models = {str(item.get("id", "")) for item in api.get("models", []) if item.get("id")}
+    if request.model not in available_models:
+        raise HTTPException(400, "所选模型不属于该接口返回的模型列表")
+
+    base_url = str(api.get("base_url", "")).rstrip("/")
+    if not base_url.startswith(("http://", "https://")):
+        raise HTTPException(400, "扫描结果中的模型接口地址无效")
+    chat_url = base_url + "/v1/chat/completions"
+    headers = {"Accept": "text/event-stream", "Content-Type": "application/json"}
+    if request.api_key and request.api_key.strip():
+        headers["Authorization"] = "Bearer " + request.api_key.strip()
+
+    async def generate():
+        payload = {
+            "model": request.model,
+            "messages": [message.model_dump() for message in request.messages],
+            "stream": True,
+        }
+        try:
+            timeout = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, verify=False) as client:
+                async with client.stream("POST", chat_url, headers=headers, json=payload) as response:
+                    if response.status_code < 200 or response.status_code >= 300:
+                        body = (await response.aread()).decode("utf-8", errors="replace")[:4000]
+                        message = f"模型接口返回 HTTP {response.status_code}: {body or response.reason_phrase}"
+                        yield "data: " + json.dumps({"type": "error", "message": message}, ensure_ascii=False) + "\\n\\n"
+                        return
+                    async for line in response.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            yield "data: {\\"type\\":\\"done\\"}\\n\\n"
+                            return
+                        try:
+                            chunk = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = chunk.get("choices", []) if isinstance(chunk, dict) else []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta", {}) or {}
+                        content = delta.get("content", "")
+                        if isinstance(content, str) and content:
+                            event = json.dumps({"type": "delta", "content": content}, ensure_ascii=False)
+                            yield "data: " + event + "\\n\\n"
+                    yield "data: {\\"type\\":\\"done\\"}\\n\\n"
+        except httpx.TimeoutException:
+            yield "data: " + json.dumps({"type": "error", "message": "模型响应超时，请检查服务状态或稍后重试"}, ensure_ascii=False) + "\\n\\n"
+        except httpx.HTTPError as exc:
+            yield "data: " + json.dumps({"type": "error", "message": f"连接模型接口失败：{str(exc)[:500]}"}, ensure_ascii=False) + "\\n\\n"
+        except Exception as exc:
+            yield "data: " + json.dumps({"type": "error", "message": f"处理模型响应时发生错误：{str(exc)[:500]}"}, ensure_ascii=False) + "\\n\\n"
+
+    return StreamingResponse(generate(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "service": "Scan LLM API"}
@@ -334,6 +420,7 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 .actions{display:flex;justify-content:flex-end;margin-top:16px}.progress-wrap{height:7px;background:#edf1f6;border-radius:8px;overflow:hidden;margin-top:10px}.progress{height:100%;background:#3478f6;width:0%;transition:width .25s}
 .table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}th{text-align:left;color:#8995a5;font-size:11px;font-weight:600;background:#fafbfd}td,th{padding:13px 12px;border-bottom:1px solid #edf1f5}td{font-size:12px}.pill{padding:4px 8px;border-radius:20px;font-size:11px;background:#edf2f8;color:#66758a}.pill.green{background:#e9f8f0;color:#13945e}.pill.blue{background:#edf3ff;color:#2863db}.empty{text-align:center;color:#9aa5b3;padding:38px}
 .detail{background:#f8faff;border:1px solid #e6edf8;border-radius:8px;padding:12px;margin-top:8px;white-space:normal;min-width:250px}.model{display:inline-block;background:#eaf1ff;color:#285dca;padding:3px 8px;border-radius:5px;margin:3px;font-size:11px}
+.chat-mask{display:none;position:fixed;inset:0;background:#17243a66;z-index:50;align-items:center;justify-content:center;padding:20px}.chat-dialog{width:min(820px,100%);height:min(760px,92vh);background:#fff;border-radius:14px;box-shadow:0 24px 80px #10213a40;display:flex;flex-direction:column;overflow:hidden}.chat-head{padding:17px 21px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}.chat-head h2{font-size:17px;margin:0}.chat-meta{font-size:12px;color:var(--muted);margin-top:3px}.chat-close{border:0;background:#f1f4f8;border-radius:7px;padding:7px 11px;cursor:pointer}.chat-config{padding:13px 20px;border-bottom:1px solid var(--line);display:grid;grid-template-columns:1fr 1fr;gap:12px}.chat-config label{margin-bottom:5px}.chat-config select,.chat-config input{width:100%;border:1px solid #dce4ee;border-radius:7px;padding:9px;background:#fff}.chat-messages{flex:1;overflow:auto;padding:20px;background:#f7f9fc;display:flex;flex-direction:column;gap:14px}.chat-msg{max-width:85%;padding:11px 14px;border-radius:11px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}.chat-msg.user{align-self:flex-end;background:#e8f0ff;color:#1d4fb5}.chat-msg.assistant{align-self:flex-start;background:#fff;border:1px solid #e7edf4}.chat-msg.error{align-self:flex-start;background:#fff1f0;color:#b42318;border:1px solid #ffd7d2}.chat-compose{padding:14px 18px;border-top:1px solid var(--line);display:flex;gap:10px;align-items:flex-end}.chat-compose textarea{flex:1;resize:vertical;min-height:66px;max-height:160px;border:1px solid #dce4ee;border-radius:8px;padding:10px;font:inherit;outline:none}.chat-compose textarea:focus{border-color:#6d9af6}.chat-hint{font-size:11px;color:#98a3b2;padding:0 20px 10px}@media(max-width:650px){.chat-mask{padding:0}.chat-dialog{height:100vh;border-radius:0}.chat-config{grid-template-columns:1fr}.chat-msg{max-width:94%}}
 @media(max-width:1000px){.sidebar{width:190px}.cards{grid-template-columns:repeat(2,1fr)}.form-grid{grid-template-columns:1fr 1fr}}@media(max-width:650px){.sidebar{display:none}.content{padding:20px 14px}.top{padding:0 16px}.cards{gap:9px}.stat{padding:14px}.form-grid{grid-template-columns:1fr}}
 </style></head>
 <body><div class="app">
@@ -355,8 +442,9 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 <div class="actions" style="gap:10px"><button class="btn secondary" id="stopBtn" onclick="stopScan()" style="display:none;background:#fff0f0;color:#c43d3d">停止扫描</button><button class="btn" id="startBtn" onclick="startScan()">开始扫描　→</button></div>
 <div id="taskBox" style="display:none;margin-top:18px"><div style="display:flex;justify-content:space-between"><b id="taskStatus">正在扫描</b><span id="taskPercent">0%</span></div><div class="progress-wrap"><div class="progress" id="progress"></div></div><div class="sub" id="taskInfo" style="margin-top:8px;font-size:12px"></div></div></section>
 <section class="panel"><div class="panel-head"><div class="panel-title">扫描结果</div><span class="pill" id="resultCount">0 条记录</span></div>
-<div class="table-wrap"><table><thead><tr><th>目标地址</th><th>端口</th><th>服务识别</th><th>API 状态</th><th>模型数量</th><th>响应时间</th><th>详情</th></tr></thead><tbody id="results"><tr><td colspan="7" class="empty">尚无扫描结果，请先发起扫描</td></tr></tbody></table></div></section>
+<div class="table-wrap"><table><thead><tr><th>目标地址</th><th>端口</th><th>服务识别</th><th>API 状态</th><th>模型数量</th><th>响应时间</th><th>操作</th></tr></thead><tbody id="results"><tr><td colspan="7" class="empty">尚无扫描结果，请先发起扫描</td></tr></tbody></table></div></section>
 </div></main></div>
+<div class="chat-mask" id="chatMask" onclick="if(event.target===this)closeChat()"><section class="chat-dialog" role="dialog" aria-modal="true" aria-label="模型在线对话"><header class="chat-head"><div><h2>模型在线对话</h2><div class="chat-meta" id="chatMeta">选择模型并开始提问</div></div><button class="chat-close" onclick="closeChat()">关闭</button></header><div class="chat-config"><div><label>模型</label><select id="chatModel"></select></div><div><label>API Key（可选，仅本次会话使用）</label><input id="chatApiKey" type="password" autocomplete="off" placeholder="无需鉴权可留空"></div></div><div class="chat-messages" id="chatMessages"><div class="sub" style="text-align:center;margin:auto">向模型发送第一条消息，开始对话。</div></div><div class="chat-hint">支持多轮上下文 · 流式输出 · Ctrl + Enter 发送</div><footer class="chat-compose"><textarea id="chatInput" placeholder="输入消息……"></textarea><button class="btn" id="chatSend" onclick="sendChat()">发送</button></footer></section></div>
 <script>
 let activeTask=null,pollTimer=null;
 const $=id=>document.getElementById(id);
@@ -402,10 +490,41 @@ function renderResults(rows){
  if(!rows.length){$('results').innerHTML='<tr><td colspan="7" class="empty">扫描完成，未发现开放端口</td></tr>';return}
  $('results').innerHTML=rows.map((x,i)=>{const a=x.api||{},ok=a.detected;
  const models=(a.models||[]).map(m=>'<span class="model">'+esc(m.id)+'</span>').join('')||'—';
- return '<tr><td><b>'+esc(x.host)+'</b></td><td>'+x.port+'</td><td>'+esc(x.service)+'</td><td><span class="pill '+(ok?'green':'')+'">'+(ok?'已识别':'未识别')+'</span></td><td>'+(a.model_count||0)+'</td><td>'+(a.latency_ms??'—')+(a.latency_ms?' ms':'')+'</td><td><button class="btn secondary" onclick="toggleDetail('+i+')">查看</button><div id="detail'+i+'" style="display:none"><div class="detail"><b>接口地址：</b>'+esc(a.base_url||'—')+'<br><b>接口路径：</b>'+esc(a.endpoint||'—')+'<br><b>模型：</b>'+models+'<br><b>说明：</b>'+esc(a.error||'接口响应正常')+'</div></div></td></tr>'}).join('');
+ return '<tr><td><b>'+esc(x.host)+'</b></td><td>'+x.port+'</td><td>'+esc(x.service)+'</td><td><span class="pill '+(ok?'green':'')+'">'+(ok?'已识别':'未识别')+'</span></td><td>'+(a.model_count||0)+'</td><td>'+(a.latency_ms??'—')+(a.latency_ms?' ms':'')+'</td><td><button class="btn secondary" onclick="toggleDetail('+i+')">详情</button> '+(ok&&a.models&&a.models.length?'<button class="btn" onclick="openChat('+i+')">在线对话</button>':'')+'<div id="detail'+i+'" style="display:none"><div class="detail"><b>接口地址：</b>'+esc(a.base_url||'—')+'<br><b>接口路径：</b>'+esc(a.endpoint||'—')+'<br><b>模型：</b>'+models+'<br><b>说明：</b>'+esc(a.error||'接口响应正常')+'</div></div></td></tr>'}).join('');
  window.currentRows=rows;
 }
 function toggleDetail(i){const el=$('detail'+i);el.style.display=el.style.display==='none'?'block':'none'}
+let chatTarget=null,chatMessages=[];
+function openChat(i){
+ const row=(window.currentRows||[])[i],api=row&&row.api;if(!row||!api||!api.detected||!api.models||!api.models.length)return;
+ chatTarget={task_id:activeTask,host:row.host,port:row.port};
+ if(!chatTarget.task_id){alert('当前扫描任务上下文已失效，请重新扫描后再发起对话');return}
+ $('chatModel').innerHTML=api.models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.id)+'</option>').join('');
+ $('chatMeta').textContent=row.host+':'+row.port+' · '+(api.base_url||'');$('chatApiKey').value='';chatMessages=[];$('chatMessages').innerHTML='<div class="sub" style="text-align:center;margin:auto">向模型发送第一条消息，开始对话。</div>';
+ $('chatMask').style.display='flex';$('chatInput').focus();
+}
+function closeChat(){$('chatMask').style.display='none'}
+function addChatBubble(role,content){const box=document.createElement('div');box.className='chat-msg '+role;box.textContent=content;$('chatMessages').appendChild(box);$('chatMessages').scrollTop=$('chatMessages').scrollHeight;return box}
+function parseChatFrame(frame,assistantBubble){const line=frame.split(/\\r?\\n/).find(x=>x.startsWith('data:'));if(!line)return;try{const event=JSON.parse(line.slice(5).trim());if(event.type==='delta'){assistantBubble.textContent+=event.content;$('chatMessages').scrollTop=$('chatMessages').scrollHeight}else if(event.type==='error'){assistantBubble.className='chat-msg error';assistantBubble.textContent=event.message;throw new Error(event.message)}}catch(e){if(e instanceof SyntaxError)return;throw e}}
+async function sendChat(){
+ const input=$('chatInput'),content=input.value.trim();if(!content||!chatTarget)return;
+ const send=$('chatSend');send.disabled=true;input.disabled=true;
+ if(!$('chatMessages').querySelector('.chat-msg'))$('chatMessages').innerHTML='';
+ chatMessages.push({role:'user',content});addChatBubble('user',content);input.value='';
+ const assistantBubble=addChatBubble('assistant','');chatMessages.push({role:'assistant',content:''});
+ try{
+  const response=await fetch('/api/chat/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...chatTarget,model:$('chatModel').value,api_key:$('chatApiKey').value||null,messages:chatMessages.slice(0,-1)})});
+  if(!response.ok){let detail='请求失败：HTTP '+response.status;try{const data=await response.json();detail=data.detail||detail}catch(e){}throw new Error(detail)}
+  if(!response.body)throw new Error('浏览器不支持流式响应');
+  const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='',answer='';
+  while(true){const {value,done}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});const frames=buffer.split(/\\r?\\n\\r?\\n/);buffer=frames.pop()||'';for(const frame of frames){try{parseChatFrame(frame,assistantBubble);answer=assistantBubble.textContent}catch(e){throw e}}}
+  if(buffer.trim())parseChatFrame(buffer,assistantBubble);
+  chatMessages[chatMessages.length-1].content=assistantBubble.textContent;
+  if(!assistantBubble.textContent)assistantBubble.textContent='（模型未返回文本内容）';
+ }catch(e){assistantBubble.className='chat-msg error';assistantBubble.textContent=e.message;chatMessages.pop()}
+ finally{send.disabled=false;input.disabled=false;input.focus()}
+}
+$('chatInput').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();sendChat()}});
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function loadTasks(){try{const r=await fetch('/api/tasks'),a=await r.json();$('statTasks').textContent=a.length}catch(e){}}
 loadTasks();
