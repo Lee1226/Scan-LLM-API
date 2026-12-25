@@ -308,7 +308,19 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                     if response.status_code < 200 or response.status_code >= 300:
                         body = (await response.aread()).decode("utf-8", errors="replace")[:4000]
                         message = f"模型接口返回 HTTP {response.status_code}: {body or response.reason_phrase}"
-                        yield "data: " + json.dumps({"type": "error", "message": message}, ensure_ascii=False) + "\\n\\n"
+                        yield "data: " + json.dumps({"type": "error", "message": message}, ensure_ascii=False) + "\n\n"
+                        return
+                    content_type = response.headers.get("content-type", "").lower()
+                    if "application/json" in content_type:
+                        raw_body = await response.aread()
+                        try:
+                            result = json.loads(raw_body)
+                            content = result.get("choices", [{}])[0].get("message", {}).get("content", "")
+                            if isinstance(content, str) and content:
+                                yield "data: " + json.dumps({"type": "delta", "content": content}, ensure_ascii=False) + "\n\n"
+                            yield "data: " + json.dumps({"type": "done"}) + "\n\n"
+                        except (ValueError, IndexError, AttributeError, TypeError):
+                            yield "data: " + json.dumps({"type": "error", "message": "模型返回了无法识别的 JSON 响应"}, ensure_ascii=False) + "\n\n"
                         return
                     async for line in response.aiter_lines():
                         if not line.startswith("data:"):
@@ -328,14 +340,14 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                         content = delta.get("content", "")
                         if isinstance(content, str) and content:
                             event = json.dumps({"type": "delta", "content": content}, ensure_ascii=False)
-                            yield "data: " + event + "\\n\\n"
+                            yield "data: " + event + "\n\n"
                     yield "data: " + json.dumps({"type": "done"}) + "\n\n"
         except httpx.TimeoutException:
-            yield "data: " + json.dumps({"type": "error", "message": "模型响应超时，请检查服务状态或稍后重试"}, ensure_ascii=False) + "\\n\\n"
+            yield "data: " + json.dumps({"type": "error", "message": "模型响应超时，请检查服务状态或稍后重试"}, ensure_ascii=False) + "\n\n"
         except httpx.HTTPError as exc:
-            yield "data: " + json.dumps({"type": "error", "message": f"连接模型接口失败：{str(exc)[:500]}"}, ensure_ascii=False) + "\\n\\n"
+            yield "data: " + json.dumps({"type": "error", "message": f"连接模型接口失败：{str(exc)[:500]}"}, ensure_ascii=False) + "\n\n"
         except Exception as exc:
-            yield "data: " + json.dumps({"type": "error", "message": f"处理模型响应时发生错误：{str(exc)[:500]}"}, ensure_ascii=False) + "\\n\\n"
+            yield "data: " + json.dumps({"type": "error", "message": f"处理模型响应时发生错误：{str(exc)[:500]}"}, ensure_ascii=False) + "\n\n"
 
     return StreamingResponse(generate(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -449,7 +461,7 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 let activeTask=null,pollTimer=null;
 const $=id=>document.getElementById(id);
 async function startScan(){
- const hosts=$('hosts').value.split(/[，,\\n\\r]+/).map(x=>x.trim()).filter(Boolean);
+ const hosts=$('hosts').value.split(/[，,\n\r]+/).map(x=>x.trim()).filter(Boolean);
  if(!hosts.length){alert('请填写至少一个目标 IP 地址');return}
  const portSpec=$('portSpec').value.trim();
  if(!portSpec){alert('请填写至少一个端口或端口范围');return}
@@ -506,7 +518,7 @@ function openChat(i){
 }
 function closeChat(){$('chatMask').style.display='none'}
 function addChatBubble(role,content){const box=document.createElement('div');box.className='chat-msg '+role;box.textContent=content;$('chatMessages').appendChild(box);$('chatMessages').scrollTop=$('chatMessages').scrollHeight;return box}
-function parseChatFrame(frame,assistantBubble){const line=frame.split(/\\r?\\n/).find(x=>x.startsWith('data:'));if(!line)return;try{const event=JSON.parse(line.slice(5).trim());if(event.type==='delta'){assistantBubble.textContent+=event.content;$('chatMessages').scrollTop=$('chatMessages').scrollHeight}else if(event.type==='error'){assistantBubble.className='chat-msg error';assistantBubble.textContent=event.message;throw new Error(event.message)}}catch(e){if(e instanceof SyntaxError)return;throw e}}
+function parseChatFrame(frame,assistantBubble){const line=frame.split(/\r?\n/).find(x=>x.startsWith('data:'));if(!line)return;try{const event=JSON.parse(line.slice(5).trim());if(event.type==='delta'){assistantBubble.textContent+=event.content;$('chatMessages').scrollTop=$('chatMessages').scrollHeight}else if(event.type==='error'){assistantBubble.className='chat-msg error';assistantBubble.textContent=event.message;throw new Error(event.message)}}catch(e){if(e instanceof SyntaxError)return;throw e}}
 async function sendChat(){
  const input=$('chatInput'),content=input.value.trim();if(!content||!chatTarget)return;
  const send=$('chatSend');send.disabled=true;input.disabled=true;
@@ -518,7 +530,7 @@ async function sendChat(){
   if(!response.ok){let detail='请求失败：HTTP '+response.status;try{const data=await response.json();detail=data.detail||detail}catch(e){}throw new Error(detail)}
   if(!response.body)throw new Error('浏览器不支持流式响应');
   const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='',answer='';
-  while(true){const {value,done}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});const frames=buffer.split(/\\r?\\n\\r?\\n/);buffer=frames.pop()||'';for(const frame of frames){try{parseChatFrame(frame,assistantBubble);answer=assistantBubble.textContent}catch(e){throw e}}}
+  while(true){const {value,done}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});const frames=buffer.split(/\r?\n\r?\n/);buffer=frames.pop()||'';for(const frame of frames){try{parseChatFrame(frame,assistantBubble);answer=assistantBubble.textContent}catch(e){throw e}}}
   if(buffer.trim())parseChatFrame(buffer,assistantBubble);
   chatMessages[chatMessages.length-1].content=assistantBubble.textContent;
   if(!assistantBubble.textContent)assistantBubble.textContent='（模型未返回文本内容）';
