@@ -818,13 +818,19 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
  </section>
 </div>
 <div class="content" id="embeddingView" style="display:none">
- <div class="heading"><div><h1>Embedding 模型测试</h1><div class="sub">调用 OpenAI-compatible /v1/embeddings 接口，验证文本向量化并比较语义相似度。</div></div><button class="btn secondary" onclick="switchView('assets')">返回模型资产库</button></div>
- <section class="panel"><div class="panel-head"><div class="panel-title">测试配置</div><span class="pill blue">TEXT EMBEDDINGS</span></div>
+ <div class="heading"><div><h1>Embedding 模型评测</h1><div class="sub">覆盖语义相似度、Top-K 语义检索和批量性能测试，不再局限于两段文本比较。</div></div><button class="btn secondary" onclick="switchView('assets')">返回模型资产库</button></div>
+ <section class="panel"><div class="panel-head"><div class="panel-title">评测配置</div><span class="pill blue">EMBEDDING BENCHMARK</span></div>
   <div class="test-config"><div><label>模型资产</label><select id="embeddingAsset" onchange="refreshEmbeddingModels()"></select></div><div><label>Embedding 模型</label><select id="embeddingModel"></select></div><div><label>API Key（可选）</label><input id="embeddingApiKey" type="password" autocomplete="off" placeholder="无需鉴权可留空"></div></div>
-  <div class="test-grid" style="margin-top:18px"><div><label>文本 A</label><textarea id="embeddingTextA" placeholder="输入第一段文本">人工智能正在改变人们的生活方式。</textarea></div><div><label>文本 B（用于相似度比较，可选）</label><textarea id="embeddingTextB" placeholder="输入另一段待比较文本">AI 正在影响我们的日常生活。</textarea></div></div>
-  <div class="actions"><button class="btn" id="embeddingRun" onclick="runEmbeddingTest()">生成向量并计算相似度　→</button></div><div id="embeddingError" class="sub" style="display:none;color:#b42318;margin-top:12px"></div>
+  <div style="margin-top:18px"><label>评测类型</label><select id="embeddingMode" onchange="switchEmbeddingMode()" style="width:100%;max-width:360px;border:1px solid #dce4ee;border-radius:7px;padding:10px;background:#fff"><option value="similarity">语义相似度 · 多文本矩阵</option><option value="retrieval">语义检索 · Top-K 排序</option><option value="performance">批量性能 · 吞吐与延迟</option></select></div>
+  <div id="embeddingSimilarityPanel" style="margin-top:16px"><label>测试文本（每行一条，至少 2 条，最多 20 条）</label><textarea id="embeddingSimilarityTexts" style="width:100%;min-height:145px;resize:vertical;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit">人工智能正在改变人们的生活方式。
+AI 正在影响我们的日常生活。
+今天天气晴朗，适合外出散步。
+我想购买一部拍照效果好的手机。</textarea><div class="sub" style="margin-top:6px;font-size:11px">生成所有文本的向量，并计算两两余弦相似度矩阵，可观察语义接近与语义区分能力。</div></div>
+  <div id="embeddingRetrievalPanel" style="display:none;margin-top:16px"><div><label>查询文本</label><textarea id="embeddingQuery" style="width:100%;min-height:75px;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit" placeholder="例如：如何提升手机拍摄夜景的清晰度？"></textarea></div><div style="margin-top:12px"><label>候选文本（每行一条，最多 49 条）</label><textarea id="embeddingCandidates" style="width:100%;min-height:150px;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit" placeholder="输入候选文档或答案，每行一条"></textarea></div><div class="test-config" style="margin-top:12px"><div><label>相关候选序号（从 1 开始，逗号分隔）</label><input id="embeddingRelevant" value="1" placeholder="例如：1,3"></div><div><label>Top-K</label><select id="embeddingTopK"><option>1</option><option>3</option><option selected>5</option><option>10</option><option>20</option></select></div><div class="sub" style="align-self:end;font-size:11px">相关序号作为标准答案，用于计算检索指标。</div></div></div>
+  <div id="embeddingPerformancePanel" style="display:none;margin-top:16px"><label>性能测试文本（每行一条，最多 20 条）</label><textarea id="embeddingPerformanceTexts" style="width:100%;min-height:120px;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit" placeholder="每行一条待向量化文本"></textarea><div style="margin-top:12px;max-width:260px"><label>重复请求次数（1～5）</label><select id="embeddingRepeats"><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select></div><div class="sub" style="margin-top:7px;font-size:11px">按批次重复请求，统计平均/最快/最慢延迟和文本处理吞吐量；结果受网络、服务负载和并发影响。</div></div>
+  <div class="actions"><button class="btn" id="embeddingRun" onclick="runEmbeddingEvaluation()">开始评测　→</button></div><div id="embeddingError" class="sub" style="display:none;color:#b42318;margin-top:12px"></div>
  </section>
- <section class="panel" id="embeddingResult" style="display:none"><div class="panel-head"><div class="panel-title">测试结果</div><span class="pill green">请求成功</span></div><div class="metric-row"><div class="metric"><span class="sub">向量维度</span><strong id="embeddingDimensions">—</strong></div><div class="metric"><span class="sub">接口耗时</span><strong id="embeddingLatency">—</strong></div><div class="metric"><span class="sub">余弦相似度</span><strong id="embeddingSimilarity">—</strong></div></div><div id="embeddingVectors" class="test-result"></div><div class="sub" id="embeddingUsage" style="margin-top:12px"></div></section>
+ <section class="panel" id="embeddingResult" style="display:none"><div class="panel-head"><div class="panel-title">评测结果</div><span class="pill green">请求成功</span></div><div id="embeddingMetrics" class="metric-row"></div><div id="embeddingDetails" class="test-result"></div></section>
 </div>
 </main></div>
 <div class="chat-mask" id="chatMask" onclick="if(event.target===this)closeChat()"><section class="chat-dialog" role="dialog" aria-modal="true" aria-label="模型在线对话"><header class="chat-head"><div><h2>模型在线对话</h2><div class="chat-meta" id="chatMeta">选择模型并开始提问</div></div><button class="chat-close" onclick="closeChat()">关闭</button></header><div class="chat-config"><div><label>模型</label><select id="chatModel"></select></div><div><label>API Key（可选，仅本次会话使用）</label><input id="chatApiKey" type="password" autocomplete="off" placeholder="无需鉴权可留空"></div></div><div class="chat-messages" id="chatMessages"><div class="sub" style="text-align:center;margin:auto">向模型发送第一条消息，开始对话。</div></div><div class="chat-hint">支持多轮上下文 · 流式输出 · Ctrl + Enter 发送</div><footer class="chat-compose"><textarea id="chatInput" placeholder="输入消息……"></textarea><button class="btn" id="chatSend" onclick="sendChat()">发送</button></footer></section></div>
@@ -880,20 +886,37 @@ function renderResults(rows){
 }
 function toggleDetail(i){const el=$('detail'+i);el.style.display=el.style.display==='none'?'block':'none'}
 let chatTarget=null,chatMessages=[];
-function isEmbeddingModel(model){return /embedding|embed(?:ding)?(?:[-_.]|$)/i.test(String(model||''))}
+function isEmbeddingModel(model){return /embedding|embed(?:ding)?(?:[-_.]|$)|(^|[/_-])bge([/_-]|$)|(^|[/_-])gte([/_-]|$)|(^|[/_-])e5([/_-]|$)|jina[-_/].*embed|nomic[-_/].*embed|voyage.*embed/i.test(String(model||''))}
 function isRerankerModel(model){return /rerank|re-rank/i.test(String(model||''))}
 function openEmbeddingTest(assetId){const asset=(window.modelAssets||[]).find(x=>x.id===assetId);if(!asset)return;switchView('embedding');$('embeddingAsset').value=String(assetId);refreshEmbeddingModels();$('embeddingApiKey').value='';$('embeddingResult').style.display='none';$('embeddingError').style.display='none'}
 function refreshEmbeddingModels(){const asset=(window.modelAssets||[]).find(x=>String(x.id)===$('embeddingAsset').value);const models=(asset?.models||[]).filter(m=>isEmbeddingModel(m.id));$('embeddingModel').innerHTML=models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.id)+'</option>').join('')}
-async function runEmbeddingTest(){
- const assetId=Number($('embeddingAsset').value),model=$('embeddingModel').value;
- const texts=[$('embeddingTextA').value.trim(),$('embeddingTextB').value.trim()].filter(Boolean);
- if(!assetId||!model){alert('请选择 Embedding 模型资产和模型');return}if(!texts.length){alert('至少输入一段测试文本');return}
- const button=$('embeddingRun');button.disabled=true;button.textContent='正在请求模型…';$('embeddingError').style.display='none';$('embeddingResult').style.display='none';
- try{const response=await fetch('/api/embedding/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:assetId,model,texts,api_key:$('embeddingApiKey').value||null})});const data=await response.json();if(!response.ok)throw new Error(data.detail||'Embedding 测试失败');
- $('embeddingDimensions').textContent=data.dimensions;$('embeddingLatency').textContent=data.latency_ms+' ms';$('embeddingSimilarity').textContent=data.similarity===null?'—':data.similarity;
- $('embeddingVectors').innerHTML=data.vectors.map((v,i)=>'<div style="margin-top:14px"><b>文本 '+(i+1)+' 向量预览</b><div class="sub" style="margin:5px 0">'+esc(v.text)+'</div><div class="vector-preview">['+v.preview.join(', ')+(v.dimensions>v.preview_count?', …':'')+']</div></div>').join('');
- $('embeddingUsage').textContent=data.usage?'Token 用量：'+JSON.stringify(data.usage):'接口未返回 Token 用量信息';$('embeddingResult').style.display='block';
- }catch(e){$('embeddingError').textContent=e.message;$('embeddingError').style.display='block'}finally{button.disabled=false;button.textContent='生成向量并计算相似度　→'}
+function switchEmbeddingMode(){const mode=$('embeddingMode').value;$('embeddingSimilarityPanel').style.display=mode==='similarity'?'block':'none';$('embeddingRetrievalPanel').style.display=mode==='retrieval'?'block':'none';$('embeddingPerformancePanel').style.display=mode==='performance'?'block':'none';$('embeddingResult').style.display='none';$('embeddingError').style.display='none'}
+function renderEmbeddingMetrics(items){$('embeddingMetrics').innerHTML=items.map(x=>'<div class="metric"><span class="sub">'+esc(x[0])+'</span><strong>'+esc(x[1])+'</strong></div>').join('')}
+async function runEmbeddingEvaluation(){
+ const assetId=Number($('embeddingAsset').value),model=$('embeddingModel').value,mode=$('embeddingMode').value;
+ if(!assetId||!model){alert('请选择模型资产和 Embedding 模型');return}
+ let body={asset_id:assetId,model,mode,api_key:$('embeddingApiKey').value||null};
+ const lines=id=>$(id).value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+ if(mode==='similarity'){body.texts=lines('embeddingSimilarityTexts');if(body.texts.length<2){alert('语义相似度测试至少需要两条文本');return}if(body.texts.length>20){alert('最多支持 20 条文本');return}}
+ if(mode==='retrieval'){body.query=$('embeddingQuery').value.trim();body.candidates=lines('embeddingCandidates');body.relevant_indices=$('embeddingRelevant').value.split(/[,，;；]/).map(x=>Number(x.trim())-1);body.top_k=Number($('embeddingTopK').value);if(!body.query||!body.candidates.length){alert('请填写查询文本和候选文本');return}if(body.relevant_indices.some(x=>!Number.isInteger(x)||x<0)){alert('相关候选序号必须为正整数');return}}
+ if(mode==='performance'){body.texts=lines('embeddingPerformanceTexts');body.repeats=Number($('embeddingRepeats').value);if(!body.texts.length){alert('请填写性能测试文本');return}}
+ const button=$('embeddingRun');button.disabled=true;button.textContent='正在评测…';$('embeddingError').style.display='none';$('embeddingResult').style.display='none';
+ try{
+  const response=await fetch('/api/embedding/evaluate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const data=await response.json();if(!response.ok)throw new Error(data.detail||'Embedding 评测失败');
+  let metrics=[],details='';
+  if(mode==='similarity'){
+   metrics=[['向量维度',data.dimensions],['文本数量',data.vectors_count],['接口耗时',data.latency_ms+' ms']];
+   details='<div class="panel-title" style="margin:18px 0 10px">余弦相似度矩阵</div><div class="table-wrap"><table><thead><tr><th>文本</th>'+data.texts.map((_,i)=>'<th>文本 '+(i+1)+'</th>').join('')+'</tr></thead><tbody>'+data.similarity_matrix.map((row,i)=>'<tr><td>'+esc(data.texts[i])+'</td>'+row.map(v=>'<td>'+(v===null?'—':Number(v).toFixed(4))+'</td>').join('')+'</tr>').join('')+'</tbody></table></div><div class="sub" style="margin-top:8px">余弦相似度越接近 1，向量方向越接近；具体阈值应结合业务数据集确定。</div>';
+  }else if(mode==='retrieval'){
+   metrics=[['Hit@K',data.metrics.hit_at_k],['Precision@K',data.metrics.precision_at_k],['Recall@K',data.metrics.recall_at_k],['MRR',data.metrics.mrr],['nDCG@K',data.metrics.ndcg_at_k],['接口耗时',data.latency_ms+' ms']];
+   details='<div class="panel-title" style="margin:18px 0 10px">候选文本排序结果（Top '+data.top_k+'）</div><div class="table-wrap"><table><thead><tr><th>排名</th><th>候选序号</th><th>相似度</th><th>标准答案</th><th>候选文本</th></tr></thead><tbody>'+data.ranking.map((x,i)=>'<tr><td>'+(i+1)+'</td><td>'+x.index+'</td><td>'+Number(x.score??0).toFixed(6)+'</td><td>'+(body.relevant_indices.includes(x.index-1)?'是':'否')+'</td><td style="white-space:normal;min-width:260px">'+esc(x.text)+'</td></tr>').join('')+'</tbody></table></div><div class="sub" style="margin-top:8px">指标说明：Hit@K 判断前 K 名是否命中；Precision/Recall 衡量前 K 名的准确率和召回率；MRR 衡量首个相关结果排名；nDCG 衡量排序质量。</div>';
+  }else{
+   metrics=[['向量维度',data.dimensions],['请求次数',data.repeats],['处理文本数',data.total_texts],['平均请求耗时',data.avg_latency_ms+' ms'],['最快 / 最慢',data.min_latency_ms+' / '+data.max_latency_ms+' ms'],['吞吐量',data.throughput_texts_per_second+' 条/秒']];
+   details='<div class="sub" style="margin-top:14px">总耗时：'+data.total_elapsed_ms+' ms'+(data.usage_total_tokens===null?'':' · Token 总量：'+data.usage_total_tokens)+'</div>';
+  }
+  if(data.usage_total_tokens!==undefined&&data.usage_total_tokens!==null)details+='<div class="sub" style="margin-top:8px">Token 用量：'+data.usage_total_tokens+'</div>';
+  renderEmbeddingMetrics(metrics);$('embeddingDetails').innerHTML=details;$('embeddingResult').style.display='block';
+ }catch(e){$('embeddingError').textContent=e.message;$('embeddingError').style.display='block'}finally{button.disabled=false;button.textContent='开始评测　→'}
 }
 function openAssetChat(id){
  const asset=(window.modelAssets||[]).find(x=>x.id===id);if(!asset)return;
