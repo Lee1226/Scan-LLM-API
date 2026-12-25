@@ -29,6 +29,7 @@ class ScanRequest(BaseModel):
     hosts: list[str] = Field(min_length=1, max_length=128)
     port_start: int = Field(default=8000, ge=1, le=65535)
     port_end: int = Field(default=9000, ge=1, le=65535)
+    port_spec: str | None = Field(default=None, max_length=20000)
     timeout: float = Field(default=0.35, ge=0.1, le=3.0)
     concurrency: int = Field(default=200, ge=1, le=500)
 
@@ -112,6 +113,44 @@ def expand_targets(values: list[str]) -> list[str]:
     return sorted(targets, key=lambda item: tuple(int(x) for x in item.split(".")))
 
 
+def expand_ports(spec: str | None, port_start: int, port_end: int) -> list[int]:
+    """解析端口表达式，支持单端口、逗号分隔、多段范围和混合写法。"""
+    if spec is None or not spec.strip():
+        if port_start > port_end:
+            raise ValueError("起始端口不能大于结束端口")
+        return list(range(port_start, port_end + 1))
+
+    ports: set[int] = set()
+    tokens = [part.strip() for part in spec.replace("，", ",").replace(";", ",").replace("；", ",").split(",")]
+    for token in tokens:
+        if not token:
+            continue
+        if "-" in token:
+            left, _, right = token.partition("-")
+            try:
+                start, end = int(left.strip()), int(right.strip())
+            except ValueError as exc:
+                raise ValueError(f"端口范围格式错误：{token}，例如 8000-8100") from exc
+            if start > end:
+                raise ValueError(f"端口范围起始值不能大于结束值：{token}")
+            if not (1 <= start <= 65535 and 1 <= end <= 65535):
+                raise ValueError(f"端口必须在 1～65535 之间：{token}")
+            ports.update(range(start, end + 1))
+        else:
+            try:
+                port = int(token)
+            except ValueError as exc:
+                raise ValueError(f"无效端口：{token}") from exc
+            if not 1 <= port <= 65535:
+                raise ValueError(f"端口必须在 1～65535 之间：{token}")
+            ports.add(port)
+        if len(ports) > 65535:
+            raise ValueError("端口数量不能超过 65,535 个")
+    if not ports:
+        raise ValueError("请填写至少一个有效端口，例如 8888 或 8888,9200")
+    return sorted(ports)
+
+
 async def probe_port(host: str, port: int, timeout: float, sem: asyncio.Semaphore) -> dict[str, Any] | None:
     async with sem:
         started = time.perf_counter()
@@ -166,9 +205,7 @@ async def run_scan(task_id: str, request: ScanRequest) -> None:
     task = TASKS[task_id]
     try:
         hosts = expand_targets(request.hosts)
-        if request.port_start > request.port_end:
-            raise ValueError("起始端口不能大于结束端口")
-        ports = range(request.port_start, request.port_end + 1)
+        ports = expand_ports(request.port_spec, request.port_start, request.port_end)
         total = len(hosts) * len(ports)
         if total > MAX_PORT_PROBES:
             raise ValueError(f"本次计划探测 {total:,} 个 IP/端口组合，超过上限 {MAX_PORT_PROBES:,}。请缩小端口范围或目标网段。")
@@ -225,11 +262,10 @@ async def health() -> dict[str, str]:
 
 @app.post("/api/scan")
 async def create_scan(request: ScanRequest) -> dict[str, str]:
-    if request.port_start > request.port_end:
-        raise HTTPException(400, "起始端口不能大于结束端口")
     try:
         hosts = expand_targets(request.hosts)
-        probe_count = len(hosts) * (request.port_end - request.port_start + 1)
+        ports = expand_ports(request.port_spec, request.port_start, request.port_end)
+        probe_count = len(hosts) * len(ports)
         if probe_count > MAX_PORT_PROBES:
             raise ValueError(f"本次计划探测 {probe_count:,} 个 IP/端口组合，超过上限 {MAX_PORT_PROBES:,}。请缩小端口范围或目标网段。")
     except ValueError as exc:
@@ -312,11 +348,10 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 <div class="card stat"><div class="label">模型 API 服务</div><div class="value" id="statApis">0</div><div class="hint">成功响应模型列表接口</div></div>
 <div class="card stat"><div class="label">发现模型</div><div class="value" id="statModels">0</div><div class="hint">从 /v1/models 获取</div></div></section>
 <section class="panel"><div class="panel-head"><div class="panel-title">发起网络扫描</div><span class="pill blue">TCP PORT SCAN</span></div>
-<div class="form-grid"><div><label>目标 IP / 网段（支持多个，逗号或换行分隔）</label><input id="hosts" placeholder="单 IP：172.27.13.54；网段：172.27.13.0/24；通配符：172.27.13.xx"></div>
-<div><label>起始端口</label><input id="portStart" type="number" value="8000" min="1" max="65535"></div>
-<div><label>结束端口</label><input id="portEnd" type="number" value="9000" min="1" max="65535"></div>
+<div class="form-grid" style="grid-template-columns:2fr 2fr 1fr"><div><label>目标 IP / 网段（支持多个，逗号或换行分隔）</label><input id="hosts" placeholder="单 IP：172.27.13.54；网段：172.27.13.0/24；通配符：172.27.13.xx"></div>
+<div><label>指定端口（支持单个、多个或范围）</label><input id="portSpec" value="8000-9000" placeholder="例如：8888,9200,8000-8100,11434"></div>
 <div><label>并发数</label><input id="concurrency" type="number" value="200" min="1" max="500"></div></div>
-<div class="sub" style="margin-top:10px;font-size:11px">支持单个 IP、CIDR（如 172.27.13.0/24）、通配符（如 172.27.13.xx / 172.27.*.*）和 IP 范围。单次最多 65,536 个地址、1,000,000 个 IP/端口组合。</div>
+<div class="sub" style="margin-top:10px;font-size:11px">支持单个 IP、CIDR、通配符和 IP 范围；端口支持单个（8888）、多个（8888,9200）、连续范围（8000-8100）及混合写法。单次最多 65,536 个地址、1,000,000 个 IP/端口组合。</div>
 <div class="actions" style="gap:10px"><button class="btn secondary" id="stopBtn" onclick="stopScan()" style="display:none;background:#fff0f0;color:#c43d3d">停止扫描</button><button class="btn" id="startBtn" onclick="startScan()">开始扫描　→</button></div>
 <div id="taskBox" style="display:none;margin-top:18px"><div style="display:flex;justify-content:space-between"><b id="taskStatus">正在扫描</b><span id="taskPercent">0%</span></div><div class="progress-wrap"><div class="progress" id="progress"></div></div><div class="sub" id="taskInfo" style="margin-top:8px;font-size:12px"></div></div></section>
 <section class="panel"><div class="panel-head"><div class="panel-title">扫描结果</div><span class="pill" id="resultCount">0 条记录</span></div>
@@ -328,11 +363,11 @@ const $=id=>document.getElementById(id);
 async function startScan(){
  const hosts=$('hosts').value.split(/[，,\\n\\r]+/).map(x=>x.trim()).filter(Boolean);
  if(!hosts.length){alert('请填写至少一个目标 IP 地址');return}
- const start=Number($('portStart').value),end=Number($('portEnd').value);
- if(start>end){alert('起始端口不能大于结束端口');return}
+ const portSpec=$('portSpec').value.trim();
+ if(!portSpec){alert('请填写至少一个端口或端口范围');return}
  $('startBtn').disabled=true;
  try{
-  const res=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hosts,port_start:start,port_end:end,concurrency:Number($('concurrency').value)})});
+  const res=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hosts,port_spec:portSpec,concurrency:Number($('concurrency').value)})});
   const data=await res.json();if(!res.ok)throw new Error(data.detail||'创建任务失败');
   activeTask=data.task_id;$('taskBox').style.display='block';$('taskStatus').textContent='任务已创建';$('taskInfo').textContent='任务 ID：'+activeTask;
   $('stopBtn').style.display='inline-block';$('startBtn').disabled=true;
