@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+from contextlib import contextmanager
 import json
 import socket
 import sqlite3
@@ -57,8 +58,18 @@ def db_connect() -> sqlite3.Connection:
     return conn
 
 
+@contextmanager
+def database():
+    conn = db_connect()
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def init_database() -> None:
-    with db_connect() as conn:
+    with database() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS model_assets (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -88,7 +99,7 @@ def asset_from_row(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def find_asset_by_host_port(host: str, port: int) -> dict[str, Any] | None:
-    with db_connect() as conn:
+    with database() as conn:
         row = conn.execute(
             "SELECT * FROM model_assets WHERE host=? AND port=? ORDER BY id LIMIT 1",
             (host, port),
@@ -98,7 +109,7 @@ def find_asset_by_host_port(host: str, port: int) -> dict[str, Any] | None:
 
 def save_model_asset(host: str, port: int, api: dict[str, Any]) -> bool:
     now = datetime.now(timezone.utc).isoformat()
-    with db_connect() as conn:
+    with database() as conn:
         existing = conn.execute(
             "SELECT id FROM model_assets WHERE host=? AND port=?",
             (host, port),
@@ -116,7 +127,7 @@ def save_model_asset(host: str, port: int, api: dict[str, Any]) -> bool:
 
 
 def get_model_asset(asset_id: int) -> dict[str, Any] | None:
-    with db_connect() as conn:
+    with database() as conn:
         row = conn.execute("SELECT * FROM model_assets WHERE id=?", (asset_id,)).fetchone()
     return asset_from_row(row) if row else None
 
@@ -302,6 +313,9 @@ async def run_scan(task_id: str, request: ScanRequest) -> None:
         task.update(status="running", total=total, target_count=len(hosts),
                     started_at=datetime.now(timezone.utc).isoformat())
         results = task["results"]
+        with database() as conn:
+            known_rows = conn.execute("SELECT * FROM model_assets").fetchall()
+        known_assets = {(row["host"], row["port"]): asset_from_row(row) for row in known_rows}
         # 固定数量 worker，避免大网段扫描时一次性创建海量协程。
         jobs = iter((host, port) for host in hosts for port in ports)
         sem = asyncio.Semaphore(request.concurrency)
@@ -315,7 +329,15 @@ async def run_scan(task_id: str, request: ScanRequest) -> None:
                     host, port = next(jobs)
                 except StopIteration:
                     return
-                result = await probe_port(host, port, request.timeout, sem)
+                existing = known_assets.get((host, port))
+                if existing:
+                    result = {
+                        "host": host, "port": port, "state": "open",
+                        "latency_ms": None, "service": "已收录模型接口（跳过重复扫描）",
+                        "existing_asset": existing,
+                    }
+                else:
+                    result = await probe_port(host, port, request.timeout, sem)
                 async with progress_lock:
                     done += 1
                     task["progress"] = round(done / total * 100, 1)
@@ -329,7 +351,7 @@ async def run_scan(task_id: str, request: ScanRequest) -> None:
         skipped_existing = 0
         async with httpx.AsyncClient(timeout=2.5, follow_redirects=False, verify=False) as client:
             for item in task["results"]:
-                existing = find_asset_by_host_port(item["host"], item["port"])
+                existing = item.pop("existing_asset", None) or known_assets.get((item["host"], item["port"]))
                 if existing:
                     item["api"] = {
                         "detected": True, "base_url": existing["base_url"],
@@ -367,14 +389,14 @@ async def index() -> str:
 
 @app.get("/api/assets")
 async def list_assets() -> list[dict[str, Any]]:
-    with db_connect() as conn:
+    with database() as conn:
         rows = conn.execute("SELECT * FROM model_assets ORDER BY last_seen DESC, id DESC").fetchall()
     return [asset_from_row(row) for row in rows]
 
 
 @app.delete("/api/assets/{asset_id}")
 async def delete_asset(asset_id: int) -> dict[str, Any]:
-    with db_connect() as conn:
+    with database() as conn:
         cursor = conn.execute("DELETE FROM model_assets WHERE id=?", (asset_id,))
         if cursor.rowcount == 0:
             raise HTTPException(404, "模型资产不存在")
