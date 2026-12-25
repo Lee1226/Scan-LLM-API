@@ -311,7 +311,7 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 <div><label>起始端口</label><input id="portStart" type="number" value="8000" min="1" max="65535"></div>
 <div><label>结束端口</label><input id="portEnd" type="number" value="9000" min="1" max="65535"></div>
 <div><label>并发数</label><input id="concurrency" type="number" value="200" min="1" max="500"></div></div>
-<div class="sub" style="margin-top:10px;font-size:11px">支持单个 IP、CIDR（如 172.27.13.0/24）、通配符（如 172.27.13.xx / 172.27.*.*）和 IP 范围。单次最多 65,536 个地址、250,000 个 IP/端口组合。</div>
+<div class="sub" style="margin-top:10px;font-size:11px">支持单个 IP、CIDR（如 172.27.13.0/24）、通配符（如 172.27.13.xx / 172.27.*.*）和 IP 范围。单次最多 65,536 个地址、1,000,000 个 IP/端口组合。</div>
 <div class="actions" style="gap:10px"><button class="btn secondary" id="stopBtn" onclick="stopScan()" style="display:none;background:#fff0f0;color:#c43d3d">停止扫描</button><button class="btn" id="startBtn" onclick="startScan()">开始扫描　→</button></div>
 <div id="taskBox" style="display:none;margin-top:18px"><div style="display:flex;justify-content:space-between"><b id="taskStatus">正在扫描</b><span id="taskPercent">0%</span></div><div class="progress-wrap"><div class="progress" id="progress"></div></div><div class="sub" id="taskInfo" style="margin-top:8px;font-size:12px"></div></div></section>
 <section class="panel"><div class="panel-head"><div class="panel-title">扫描结果</div><span class="pill" id="resultCount">0 条记录</span></div>
