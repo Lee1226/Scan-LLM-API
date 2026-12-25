@@ -727,7 +727,7 @@ function renderResults(rows){
 function toggleDetail(i){const el=$('detail'+i);el.style.display=el.style.display==='none'?'block':'none'}
 let chatTarget=null,chatMessages=[];
 function isEmbeddingModel(model){return /embedding|embed(?:ding)?(?:[-_.]|$)/i.test(String(model||''))}
-function openEmbeddingTest(assetId,modelId){const asset=(window.modelAssets||[]).find(x=>x.id===assetId);if(!asset)return;switchView('embedding');$('embeddingAsset').value=String(assetId);refreshEmbeddingModels();if(modelId)$('embeddingModel').value=modelId;$('embeddingApiKey').value='';$('embeddingResult').style.display='none';$('embeddingError').style.display='none'}
+function openEmbeddingTest(assetId){const asset=(window.modelAssets||[]).find(x=>x.id===assetId);if(!asset)return;switchView('embedding');$('embeddingAsset').value=String(assetId);refreshEmbeddingModels();$('embeddingApiKey').value='';$('embeddingResult').style.display='none';$('embeddingError').style.display='none'}
 function refreshEmbeddingModels(){const asset=(window.modelAssets||[]).find(x=>String(x.id)===$('embeddingAsset').value);const models=(asset?.models||[]).filter(m=>isEmbeddingModel(m.id));$('embeddingModel').innerHTML=models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.id)+'</option>').join('')}
 async function runEmbeddingTest(){
  const assetId=Number($('embeddingAsset').value),model=$('embeddingModel').value;
@@ -759,7 +759,7 @@ async function loadAssets(){
   window.modelAssets=assets;$('assetCount').textContent=assets.length;$('assetListCount').textContent=assets.length+' 条资产';
   $('assetModelCount').textContent=assets.reduce((n,a)=>n+a.models.length,0);
   if(!assets.length){$('assetRows').innerHTML='<tr><td colspan="6" class="empty">暂无模型资产，扫描发现模型 API 后会自动收录。</td></tr>';return}
-  $('assetRows').innerHTML=assets.map(a=>'<tr><td><b>'+esc(a.host)+'</b></td><td>'+a.port+'</td><td>'+esc(a.base_url+a.endpoint)+'</td><td>'+a.models.length+'</td><td>'+esc(new Date(a.first_seen).toLocaleString())+'</td><td>'+a.models.map(m=>isEmbeddingModel(m.id)?'<button class="btn" onclick="openEmbeddingTest('+a.id+',\''+esc(m.id)+'\')">Embedding 测试</button>':'<button class="btn secondary" onclick="openAssetChat('+a.id+')">在线对话</button>').join(' ')+' <button class="btn secondary" onclick="deleteAsset('+a.id+')">删除</button><div class="detail">'+a.models.map(m=>'<span class="model">'+esc(m.id)+'</span>').join('')+'</div></td></tr>').join('');
+  $('assetRows').innerHTML=assets.map(a=>'<tr><td><b>'+esc(a.host)+'</b></td><td>'+a.port+'</td><td>'+esc(a.base_url+a.endpoint)+'</td><td>'+a.models.length+'</td><td>'+esc(new Date(a.first_seen).toLocaleString())+'</td><td>'+(a.models.some(m=>isEmbeddingModel(m.id))?'<button class="btn" onclick="openEmbeddingTest('+a.id+')">Embedding 测试</button>':'')+(a.models.some(m=>!isEmbeddingModel(m.id))?'<button class="btn secondary" onclick="openAssetChat('+a.id+')">在线对话</button>':'')+' <button class="btn secondary" onclick="deleteAsset('+a.id+')">删除</button><div class="detail">'+a.models.map(m=>'<span class="model">'+esc(m.id)+'</span>').join('')+'</div></td></tr>').join('');
   const embeddingAssets=assets.filter(a=>a.models.some(m=>isEmbeddingModel(m.id)));$('embeddingAsset').innerHTML=embeddingAssets.map(a=>'<option value="'+a.id+'">'+esc(a.host+':'+a.port+' · '+a.base_url)+'</option>').join('');refreshEmbeddingModels();
  }catch(e){alert(e.message)}
 }
