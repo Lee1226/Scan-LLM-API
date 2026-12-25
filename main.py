@@ -680,7 +680,7 @@ async def embedding_evaluate(request: EmbeddingEvaluationRequest) -> dict[str, A
             for index, candidate in enumerate(request.candidates)
         ]
         ranked = sorted(scored, key=lambda item: item["score"] if item["score"] is not None else -2, reverse=True)
-        relevant = set(request.relevant_indices)
+        relevant = {index + 1 for index in request.relevant_indices}
         top = ranked[:request.top_k]
         hit = any(item["index"] in relevant for item in top)
         reciprocal_rank = next((1 / rank for rank, item in enumerate(ranked, 1) if item["index"] in relevant), 0.0)
