@@ -48,6 +48,18 @@ class EmbeddingTestRequest(BaseModel):
     texts: list[str] = Field(min_length=1, max_length=20)
     api_key: str | None = Field(default=None, max_length=4096)
 
+class EmbeddingEvaluationRequest(BaseModel):
+    asset_id: int = Field(ge=1)
+    model: str = Field(min_length=1, max_length=512)
+    mode: Literal["similarity", "retrieval", "performance"]
+    texts: list[str] = Field(default_factory=list, max_length=50)
+    query: str = Field(default="", max_length=8000)
+    candidates: list[str] = Field(default_factory=list, max_length=49)
+    relevant_indices: list[int] = Field(default_factory=list, max_length=49)
+    top_k: int = Field(default=5, ge=1, le=20)
+    repeats: int = Field(default=3, ge=1, le=5)
+    api_key: str | None = Field(default=None, max_length=4096)
+
 
 class ScanRequest(BaseModel):
     # 每项可为单 IP、CIDR、IPv4 通配符（如 172.27.13.xx）或起止范围。
@@ -548,6 +560,148 @@ async def embedding_test(request: EmbeddingTestRequest) -> dict[str, Any]:
                      "preview_count": min(16, len(vector))}
                     for index, vector in enumerate(vectors)],
     }
+
+
+@app.post("/api/embedding/evaluate")
+async def embedding_evaluate(request: EmbeddingEvaluationRequest) -> dict[str, Any]:
+    """执行语义相似度、Top-K 检索或批量性能评测。"""
+    asset = get_model_asset(request.asset_id)
+    if not asset:
+        raise HTTPException(404, "模型资产不存在或已被删除")
+    available_models = {str(item.get("id", "")) for item in asset["models"] if item.get("id")}
+    if request.model not in available_models:
+        raise HTTPException(400, "所选模型不属于该资产记录的模型列表")
+
+    if request.mode == "similarity":
+        texts = [value.strip() for value in request.texts]
+        if len(texts) < 2:
+            raise HTTPException(400, "语义相似度测试至少需要两段文本")
+        if any(not value for value in texts):
+            raise HTTPException(400, "测试文本不能为空")
+        if sum(map(len, texts)) > 40000:
+            raise HTTPException(400, "单次测试文本总长度不能超过 40,000 个字符")
+        batches = [texts]
+    elif request.mode == "retrieval":
+        query = request.query.strip()
+        candidates = [value.strip() for value in request.candidates]
+        if not query or not candidates or any(not value for value in candidates):
+            raise HTTPException(400, "请输入查询文本和至少一条候选文本")
+        if len(candidates) > 49 or len(query) + sum(map(len, candidates)) > 40000:
+            raise HTTPException(400, "候选文本最多 49 条，且总字符数不能超过 40,000")
+        if not request.relevant_indices or any(i < 0 or i >= len(candidates) for i in request.relevant_indices):
+            raise HTTPException(400, "请填写有效的相关候选序号（从 1 开始）")
+        if len(set(request.relevant_indices)) != len(request.relevant_indices):
+            raise HTTPException(400, "相关候选序号不能重复")
+        texts = [query] + candidates
+        batches = [texts]
+    else:
+        texts = [value.strip() for value in request.texts]
+        if not texts or any(not value for value in texts):
+            raise HTTPException(400, "性能测试至少需要一段非空文本")
+        if len(texts) > 20 or sum(map(len, texts)) > 40000:
+            raise HTTPException(400, "性能测试最多 20 段文本，且总字符数不能超过 40,000")
+        batches = [texts] * request.repeats
+
+    base_url = str(asset.get("base_url", "")).rstrip("/")
+    if not base_url.startswith(("http://", "https://")):
+        raise HTTPException(400, "扫描结果中的模型接口地址无效")
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if request.api_key and request.api_key.strip():
+        headers["Authorization"] = "Bearer " + request.api_key.strip()
+
+    durations: list[float] = []
+    usage_total = 0
+    usage_available = False
+    first_vectors: list[list[float]] = []
+    started_all = time.perf_counter()
+    try:
+        timeout = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, verify=False) as client:
+            for batch_index, batch in enumerate(batches):
+                started = time.perf_counter()
+                response = await client.post(
+                    base_url + "/v1/embeddings", headers=headers,
+                    json={"model": request.model, "input": batch},
+                )
+                durations.append((time.perf_counter() - started) * 1000)
+                if response.status_code < 200 or response.status_code >= 300:
+                    detail = response.text[:2000] or response.reason_phrase
+                    raise HTTPException(
+                        response.status_code if response.status_code < 500 else 502,
+                        f"Embedding 接口返回 HTTP {response.status_code}: {detail}",
+                    )
+                try:
+                    payload = response.json()
+                    data = payload.get("data", []) if isinstance(payload, dict) else []
+                    ordered = sorted(data, key=lambda item: item.get("index", 0) if isinstance(item, dict) else 0)
+                    vectors = [item.get("embedding") for item in ordered if isinstance(item, dict)]
+                    if len(vectors) != len(batch) or any(
+                        not isinstance(vector, list) or not vector or
+                        any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in vector)
+                        for vector in vectors
+                    ):
+                        raise ValueError("返回的 embedding 数量或向量格式不符合预期")
+                    dimensions = {len(vector) for vector in vectors}
+                    if len(dimensions) != 1:
+                        raise ValueError("同一次请求返回的向量维度不一致")
+                    if batch_index == 0:
+                        first_vectors = [[float(value) for value in vector] for vector in vectors]
+                    usage = payload.get("usage") if isinstance(payload, dict) else None
+                    if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), (int, float)):
+                        usage_total += int(usage["total_tokens"])
+                        usage_available = True
+                except (ValueError, TypeError, AttributeError) as exc:
+                    raise HTTPException(502, f"无法解析 Embedding 接口响应：{str(exc)[:300]}") from exc
+    except HTTPException:
+        raise
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "Embedding 接口响应超时") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"连接 Embedding 接口失败：{str(exc)[:500]}") from exc
+
+    elapsed_ms = (time.perf_counter() - started_all) * 1000
+    dims = len(first_vectors[0])
+    def cosine(left: list[float], right: list[float]) -> float | None:
+        dot = sum(a * b for a, b in zip(left, right))
+        norm_left = math.sqrt(sum(a * a for a in left))
+        norm_right = math.sqrt(sum(b * b for b in right))
+        return round(dot / (norm_left * norm_right), 6) if norm_left and norm_right else None
+
+    if request.mode == "similarity":
+        matrix = [[cosine(left, right) for right in first_vectors] for left in first_vectors]
+        return {"mode": request.mode, "dimensions": dims, "latency_ms": round(durations[0], 2),
+                "texts": texts, "similarity_matrix": matrix, "vectors_count": len(first_vectors),
+                "usage_total_tokens": usage_total if usage_available else None}
+
+    if request.mode == "retrieval":
+        scored = [
+            {"index": index + 1, "text": candidate,
+             "score": cosine(first_vectors[0], first_vectors[index + 1])}
+            for index, candidate in enumerate(request.candidates)
+        ]
+        ranked = sorted(scored, key=lambda item: item["score"] if item["score"] is not None else -2, reverse=True)
+        relevant = set(request.relevant_indices)
+        top = ranked[:request.top_k]
+        hit = any(item["index"] in relevant for item in top)
+        reciprocal_rank = next((1 / rank for rank, item in enumerate(ranked, 1) if item["index"] in relevant), 0.0)
+        precision = sum(item["index"] in relevant for item in top) / len(top) if top else 0.0
+        recall = sum(item["index"] in relevant for item in top) / len(relevant)
+        dcg = sum((1 / math.log2(rank + 1)) for rank, item in enumerate(ranked[:request.top_k], 1) if item["index"] in relevant)
+        ideal = sum(1 / math.log2(rank + 1) for rank in range(1, min(len(relevant), request.top_k) + 1))
+        return {"mode": request.mode, "dimensions": dims, "latency_ms": round(durations[0], 2),
+                "query": request.query, "top_k": request.top_k, "ranking": ranked,
+                "metrics": {"hit_at_k": int(hit), "precision_at_k": round(precision, 4),
+                            "recall_at_k": round(recall, 4), "mrr": round(reciprocal_rank, 4),
+                            "ndcg_at_k": round(dcg / ideal, 4) if ideal else 0.0},
+                "usage_total_tokens": usage_total if usage_available else None}
+
+    total_texts = len(texts) * request.repeats
+    return {"mode": request.mode, "dimensions": dims, "repeats": request.repeats,
+            "texts_per_request": len(texts), "total_texts": total_texts,
+            "total_elapsed_ms": round(elapsed_ms, 2), "avg_latency_ms": round(sum(durations) / len(durations), 2),
+            "min_latency_ms": round(min(durations), 2), "max_latency_ms": round(max(durations), 2),
+            "throughput_texts_per_second": round(total_texts / (elapsed_ms / 1000), 2) if elapsed_ms else 0,
+            "usage_total_tokens": usage_total if usage_available else None}
 
 
 @app.get("/api/health")
