@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse, Response
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="Scan LLM API", version="0.1.0", description="可视化网络端口与大模型 API 探测平台")
@@ -39,6 +39,16 @@ class ChatRequest(BaseModel):
     asset_id: int = Field(ge=1)
     model: str = Field(min_length=1, max_length=512)
     messages: list[ChatMessage] = Field(min_length=1, max_length=40)
+    api_key: str | None = Field(default=None, max_length=4096)
+
+
+class TTSSpeechRequest(BaseModel):
+    asset_id: int = Field(ge=1)
+    model: str = Field(min_length=1, max_length=512)
+    input: str = Field(min_length=1, max_length=10000)
+    voice: str = Field(default="alloy", min_length=1, max_length=128)
+    response_format: Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] = "mp3"
+    speed: float = Field(default=1.0, ge=0.25, le=4.0)
     api_key: str | None = Field(default=None, max_length=4096)
 
 
@@ -702,6 +712,41 @@ async def embedding_evaluate(request: EmbeddingEvaluationRequest) -> dict[str, A
             "min_latency_ms": round(min(durations), 2), "max_latency_ms": round(max(durations), 2),
             "throughput_texts_per_second": round(total_texts / (elapsed_ms / 1000), 2) if elapsed_ms else 0,
             "usage_total_tokens": usage_total if usage_available else None}
+
+
+@app.post("/api/tts/generate")
+async def tts_generate(request: TTSSpeechRequest) -> Response:
+    asset = get_model_asset(request.asset_id)
+    if not asset:
+        raise HTTPException(404, "模型资产不存在或已被删除")
+    available_models = {str(item.get("id", "")) for item in asset["models"] if item.get("id")}
+    if request.model not in available_models:
+        raise HTTPException(400, "所选模型不属于该资产记录的模型列表")
+    base_url = str(asset.get("base_url", "")).rstrip("/")
+    headers = {"Accept": "audio/*, application/octet-stream", "Content-Type": "application/json"}
+    if request.api_key and request.api_key.strip():
+        headers["Authorization"] = "Bearer " + request.api_key.strip()
+    payload = {"model": request.model, "input": request.input, "voice": request.voice,
+               "response_format": request.response_format, "speed": request.speed}
+    started = time.perf_counter()
+    try:
+        timeout = httpx.Timeout(connect=10.0, read=240.0, write=30.0, pool=10.0)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, verify=False) as client:
+            upstream = await client.post(base_url + "/v1/audio/speech", headers=headers, json=payload)
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "TTS 接口响应超时") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"连接 TTS 接口失败：{str(exc)[:500]}") from exc
+    elapsed = round((time.perf_counter() - started) * 1000, 2)
+    if upstream.status_code < 200 or upstream.status_code >= 300:
+        detail = upstream.text[:2500] or upstream.reason_phrase
+        raise HTTPException(upstream.status_code if upstream.status_code < 500 else 502,
+                            f"TTS 接口返回 HTTP {upstream.status_code}: {detail}。请确认服务是否支持 /v1/audio/speech")
+    content_type = upstream.headers.get("content-type", "application/octet-stream").split(";")[0]
+    if not (content_type.startswith("audio/") or content_type == "application/octet-stream") or not upstream.content:
+        raise HTTPException(502, "TTS 接口未返回有效音频数据")
+    return Response(content=upstream.content, media_type=content_type,
+                    headers={"X-TTS-Latency-Ms": str(elapsed), "X-TTS-Bytes": str(len(upstream.content))})
 
 
 @app.get("/api/health")
