@@ -1272,7 +1272,7 @@ async function sendChat(){
  const input=$('chatInput'),textContent=input.value.trim();if((!textContent&&!chatSelectedParts.length)||!chatTarget||chatGenerating)return;
  const send=$('chatSend');chatGenerating=true;send.disabled=false;send.textContent='停止';send.onclick=stopChat;input.disabled=true;chatAbortController=new AbortController();
  if(!$('chatMessages').querySelector('.chat-msg'))$('chatMessages').innerHTML='';
- const attachments=chatSelectedParts.slice(),parts=[];if(textContent)parts.push({type:'text',text:textContent});attachments.forEach(p=>parts.push({type:'image_url',image_url:{url:p.url}}));
+ const attachments=chatSelectedParts.slice(),parts=[];if(textContent)parts.push({type:'text',text:textContent});else if(attachments.length)parts.push({type:'text',text:'请描述并分析这些图片或视频关键帧。'});attachments.forEach(p=>{if(p.kind==='video')parts.push({type:'text',text:'视频关键帧时间：'+p.label});parts.push({type:'image_url',image_url:{url:p.url}})});
  const messageContent=attachments.length?parts:textContent;chatMessages.push({role:'user',content:messageContent});addChatUserBubble(textContent,attachments);input.value='';chatSelectedParts=[];renderChatAttachments();
  const assistantBubble=addChatBubble('assistant','');chatMessages.push({role:'assistant',content:''});
  try{
