@@ -776,6 +776,7 @@ async def tts_generate(request: TTSSpeechRequest) -> Response:
     else:
         # OpenAI-compatible TTS extensions may expose natural-language voice instructions.
         # The upstream server must support this field; do not silently emulate voice design.
+        payload["task_type"] = "VoiceDesign"
         payload["instructions"] = request.instructions.strip()
         if request.language and request.language != "Auto":
             payload["language"] = request.language
@@ -945,24 +946,43 @@ async def tts_stream(request: TTSStreamRequest) -> StreamingResponse:
     if request.language and request.language != "Auto":
         payload["language"] = request.language
 
+    timeout = httpx.Timeout(connect=10, read=300, write=30, pool=10)
+    client = httpx.AsyncClient(timeout=timeout, follow_redirects=False, verify=False)
+    try:
+        upstream_request = client.build_request("POST", base_url + "/v1/audio/speech",
+                                                headers=_tts_headers(request.api_key), json=payload)
+        upstream = await client.send(upstream_request, stream=True)
+    except httpx.TimeoutException as exc:
+        await client.aclose()
+        raise HTTPException(504, "流式 TTS 请求超时") from exc
+    except httpx.HTTPError as exc:
+        await client.aclose()
+        raise HTTPException(502, f"连接流式 TTS 接口失败：{str(exc)[:500]}") from exc
+    if not upstream.is_success:
+        detail = (await upstream.aread()).decode("utf-8", "replace")[:2500]
+        status = upstream.status_code
+        await upstream.aclose()
+        await client.aclose()
+        raise HTTPException(status if status < 500 else 502, f"上游 HTTP {status}: {detail}")
+    if "text/event-stream" not in upstream.headers.get("content-type", ""):
+        await upstream.aclose()
+        await client.aclose()
+        raise HTTPException(502, "上游未返回 SSE 流；请确认部署支持 stream_format=sse")
+
     async def events():
-        timeout = httpx.Timeout(connect=10, read=300, write=30, pool=10)
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, verify=False) as client:
-            async with client.stream("POST", base_url + "/v1/audio/speech",
-                                     headers=_tts_headers(request.api_key), json=payload) as upstream:
-                if not upstream.is_success:
-                    detail = (await upstream.aread()).decode("utf-8", "replace")[:2500]
-                    yield "data: " + json.dumps({"type": "error", "message": f"上游 HTTP {upstream.status_code}: {detail"}, ensure_ascii=False) + "\\n\\n"
-                    return
-                ctype = upstream.headers.get("content-type", "")
-                if "text/event-stream" not in ctype:
-                    yield "data: " + json.dumps({"type": "error", "message": "上游未返回 SSE 流；请确认部署支持 stream_format=sse"}, ensure_ascii=False) + "\\n\\n"
-                    return
-                async for chunk in upstream.aiter_bytes():
-                    if chunk:
-                        yield chunk
-    return StreamingResponse(events(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        try:
+            async for chunk in upstream.aiter_bytes():
+                if chunk:
+                    yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    response_headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    for header in ("X-Sample-Rate", "X-Channels", "X-Bit-Depth"):
+        if upstream.headers.get(header):
+            response_headers[header] = upstream.headers[header]
+    return StreamingResponse(events(), media_type="text/event-stream", headers=response_headers)
 
 
 @app.get("/api/health")
