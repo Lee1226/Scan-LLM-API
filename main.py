@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import mimetypes
 import ipaddress
 from contextlib import contextmanager
 import json
@@ -14,7 +16,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, File, Form, UploadFile
 from fastapi.responses import HTMLResponse, StreamingResponse, Response
 from pydantic import BaseModel, Field
 
@@ -52,6 +54,29 @@ class TTSSpeechRequest(BaseModel):
     instructions: str | None = Field(default=None, max_length=2000)
     response_format: Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] = "mp3"
     speed: float = Field(default=1.0, ge=0.25, le=4.0)
+    api_key: str | None = Field(default=None, max_length=4096)
+
+
+class TTSCloneRequest(BaseModel):
+    asset_id: int = Field(ge=1)
+    model: str = Field(min_length=1, max_length=512)
+    profile_id: int = Field(ge=1)
+    input: str = Field(min_length=1, max_length=10000)
+    language: str = Field(default="Auto", min_length=1, max_length=64)
+    response_format: Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] = "wav"
+    speed: float = Field(default=1.0, ge=0.25, le=4.0)
+    api_key: str | None = Field(default=None, max_length=4096)
+
+
+class TTSStreamRequest(BaseModel):
+    asset_id: int = Field(ge=1)
+    model: str = Field(min_length=1, max_length=512)
+    input: str = Field(min_length=1, max_length=10000)
+    mode: Literal["preset", "design", "clone"] = "preset"
+    voice: str | None = Field(default="vivian", min_length=1, max_length=128)
+    profile_id: int | None = Field(default=None, ge=1)
+    language: str = Field(default="Auto", min_length=1, max_length=64)
+    instructions: str | None = Field(default=None, max_length=2000)
     api_key: str | None = Field(default=None, max_length=4096)
 
 
@@ -119,6 +144,19 @@ def init_database() -> None:
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_model_assets_host_port ON model_assets(host, port)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tts_voice_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                asset_id INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                name TEXT NOT NULL,
+                ref_text TEXT NOT NULL,
+                audio_path TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tts_voice_profiles_asset ON tts_voice_profiles(asset_id)")
 
 
 def asset_from_row(row: sqlite3.Row) -> dict[str, Any]:
@@ -763,6 +801,170 @@ async def tts_generate(request: TTSSpeechRequest) -> Response:
                     headers={"X-TTS-Latency-Ms": str(elapsed), "X-TTS-Bytes": str(len(upstream.content))})
 
 
+def _tts_asset_and_model(asset_id: int, model: str) -> tuple[dict[str, Any], str]:
+    asset = get_model_asset(asset_id)
+    if not asset:
+        raise HTTPException(404, "模型资产不存在或已被删除")
+    available_models = {str(item.get("id", "")) for item in asset["models"] if item.get("id")}
+    if model not in available_models:
+        raise HTTPException(400, "所选模型不属于该资产记录的模型列表")
+    return asset, str(asset.get("base_url", "")).rstrip("/")
+
+
+def _tts_headers(api_key: str | None) -> dict[str, str]:
+    headers = {"Accept": "audio/*, application/octet-stream, text/event-stream", "Content-Type": "application/json"}
+    if api_key and api_key.strip():
+        headers["Authorization"] = "Bearer " + api_key.strip()
+    return headers
+
+
+def _get_voice_profile(profile_id: int, asset_id: int, model: str | None = None) -> dict[str, Any]:
+    with database() as conn:
+        row = conn.execute("SELECT * FROM tts_voice_profiles WHERE id=? AND asset_id=?",
+                           (profile_id, asset_id)).fetchone()
+    if not row:
+        raise HTTPException(404, "参考音色不存在或不属于当前模型资产")
+    profile = dict(row)
+    if model and profile["model"] != model:
+        raise HTTPException(400, "该参考音色是为其他模型创建的，请重新上传参考音频")
+    path = Path(profile["audio_path"])
+    if not path.is_file():
+        raise HTTPException(404, "参考音频文件不存在，请重新上传")
+    return profile
+
+
+@app.post("/api/tts/voices")
+async def create_tts_voice_profile(
+    asset_id: int = Form(...), model: str = Form(...), name: str = Form(...),
+    ref_text: str = Form(...), audio: UploadFile = File(...)
+) -> dict[str, Any]:
+    _tts_asset_and_model(asset_id, model)
+    if not name.strip() or not ref_text.strip():
+        raise HTTPException(400, "请填写音色名称和参考音频对应的文本")
+    content = await audio.read()
+    if not content or len(content) > 15 * 1024 * 1024:
+        raise HTTPException(400, "参考音频不能为空，且不能超过 15 MB")
+    mime = audio.content_type or mimetypes.guess_type(audio.filename or "")[0] or "application/octet-stream"
+    if not (mime.startswith("audio/") or mime in {"application/octet-stream"}):
+        raise HTTPException(400, "请上传音频文件")
+    ext = Path(audio.filename or "reference.wav").suffix.lower()
+    if ext not in {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac"}:
+        ext = mimetypes.guess_extension(mime) or ".audio"
+    folder = DB_PATH.parent / "tts_voices"
+    folder.mkdir(parents=True, exist_ok=True)
+    filename = f"{uuid.uuid4().hex}{ext}"
+    path = folder / filename
+    path.write_bytes(content)
+    created = datetime.now(timezone.utc).isoformat()
+    try:
+        with database() as conn:
+            cur = conn.execute(
+                "INSERT INTO tts_voice_profiles(asset_id,model,name,ref_text,audio_path,mime_type,created_at) VALUES(?,?,?,?,?,?,?)",
+                (asset_id, model, name.strip(), ref_text.strip(), str(path), mime, created))
+            profile_id = cur.lastrowid
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return {"id": profile_id, "asset_id": asset_id, "model": model, "name": name.strip(),
+            "ref_text": ref_text.strip(), "created_at": created, "size_bytes": len(content)}
+
+
+@app.get("/api/tts/voices")
+async def list_tts_voice_profiles(asset_id: int, model: str | None = None) -> list[dict[str, Any]]:
+    _tts_asset_and_model(asset_id, model) if model else (get_model_asset(asset_id) or
+        (_ for _ in ()).throw(HTTPException(404, "模型资产不存在或已被删除")))
+    with database() as conn:
+        if model:
+            rows = conn.execute("SELECT id,asset_id,model,name,ref_text,mime_type,created_at FROM tts_voice_profiles WHERE asset_id=? AND model=? ORDER BY id DESC",
+                                (asset_id, model)).fetchall()
+        else:
+            rows = conn.execute("SELECT id,asset_id,model,name,ref_text,mime_type,created_at FROM tts_voice_profiles WHERE asset_id=? ORDER BY id DESC",
+                                (asset_id,)).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.delete("/api/tts/voices/{profile_id}")
+async def delete_tts_voice_profile(profile_id: int) -> dict[str, str]:
+    with database() as conn:
+        row = conn.execute("SELECT audio_path FROM tts_voice_profiles WHERE id=?", (profile_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "参考音色不存在")
+        conn.execute("DELETE FROM tts_voice_profiles WHERE id=?", (profile_id,))
+    Path(row["audio_path"]).unlink(missing_ok=True)
+    return {"status": "deleted"}
+
+
+@app.post("/api/tts/clone")
+async def tts_clone(request: TTSCloneRequest) -> Response:
+    asset, base_url = _tts_asset_and_model(request.asset_id, request.model)
+    profile = _get_voice_profile(request.profile_id, request.asset_id, request.model)
+    audio = Path(profile["audio_path"]).read_bytes()
+    data_url = f"data:{profile['mime_type']};base64," + base64.b64encode(audio).decode("ascii")
+    payload = {"model": request.model, "input": request.input, "voice": "default",
+               "language": request.language, "response_format": request.response_format,
+               "speed": request.speed,
+               "references": [{"audio_path": data_url, "text": profile["ref_text"]}]}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=240, write=30, pool=10),
+                                     follow_redirects=False, verify=False) as client:
+            upstream = await client.post(base_url + "/v1/audio/speech",
+                                         headers=_tts_headers(request.api_key), json=payload)
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "声音克隆请求超时") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"连接声音克隆接口失败：{str(exc)[:500]}") from exc
+    if not upstream.is_success:
+        raise HTTPException(upstream.status_code if upstream.status_code < 500 else 502,
+                            f"声音克隆接口返回 HTTP {upstream.status_code}: {upstream.text[:2500]}")
+    content_type = upstream.headers.get("content-type", "application/octet-stream").split(";")[0]
+    if not content_type.startswith("audio/") and content_type != "application/octet-stream":
+        raise HTTPException(502, "声音克隆接口未返回音频数据")
+    return Response(upstream.content, media_type=content_type,
+                    headers={"X-TTS-Bytes": str(len(upstream.content))})
+
+
+@app.post("/api/tts/stream")
+async def tts_stream(request: TTSStreamRequest) -> StreamingResponse:
+    asset, base_url = _tts_asset_and_model(request.asset_id, request.model)
+    payload: dict[str, Any] = {"model": request.model, "input": request.input,
+                               "stream_format": "sse", "response_format": "pcm"}
+    if request.mode == "preset":
+        payload["voice"] = request.voice or "vivian"
+    elif request.mode == "design":
+        if not (request.instructions or "").strip():
+            raise HTTPException(400, "音色设计模式必须填写声音描述")
+        payload.update(task_type="VoiceDesign", instructions=request.instructions.strip())
+    else:
+        if not request.profile_id:
+            raise HTTPException(400, "声音克隆模式请选择已保存的参考音色")
+        profile = _get_voice_profile(request.profile_id, request.asset_id, request.model)
+        audio = Path(profile["audio_path"]).read_bytes()
+        data_url = f"data:{profile['mime_type']};base64," + base64.b64encode(audio).decode("ascii")
+        payload["voice"] = "default"
+        payload["references"] = [{"audio_path": data_url, "text": profile["ref_text"]}]
+    if request.language and request.language != "Auto":
+        payload["language"] = request.language
+
+    async def events():
+        timeout = httpx.Timeout(connect=10, read=300, write=30, pool=10)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, verify=False) as client:
+            async with client.stream("POST", base_url + "/v1/audio/speech",
+                                     headers=_tts_headers(request.api_key), json=payload) as upstream:
+                if not upstream.is_success:
+                    detail = (await upstream.aread()).decode("utf-8", "replace")[:2500]
+                    yield "data: " + json.dumps({"type": "error", "message": f"上游 HTTP {upstream.status_code}: {detail"}, ensure_ascii=False) + "\\n\\n"
+                    return
+                ctype = upstream.headers.get("content-type", "")
+                if "text/event-stream" not in ctype:
+                    yield "data: " + json.dumps({"type": "error", "message": "上游未返回 SSE 流；请确认部署支持 stream_format=sse"}, ensure_ascii=False) + "\\n\\n"
+                    return
+                async for chunk in upstream.aiter_bytes():
+                    if chunk:
+                        yield chunk
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "service": "Scan LLM API"}
@@ -884,6 +1086,8 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 <div id="ttsDesignField" style="display:none;margin-top:14px"><label>音色设计描述</label><textarea id="ttsInstructions" style="width:100%;min-height:100px;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit" placeholder="例如：温暖、沉稳的成年男性声音，中低音，语速适中，吐字清晰，带有自然亲切的播音感。"></textarea><div class="sub" style="margin-top:6px;font-size:11px">用自然语言描述希望生成的声音特征。需要选择支持 VoiceDesign / instructions 的模型和服务端协议。</div></div>
 <div class="sub" style="margin-top:9px;font-size:11px">预设音色通过 /v1/audio/speech 生成；自定义音色设计会额外发送 instructions 和 language 字段。若服务端不支持这些扩展参数，将返回对应错误，不会伪装成已支持。</div>
 <div class="actions"><button class="btn" id="ttsRun" onclick="runTTS()">生成语音　→</button></div><div id="ttsError" class="sub" style="display:none;color:#b42318;margin-top:12px"></div></section>
+<section class="panel"><div class="panel-title">参考音频与声音克隆</div><div class="sub" style="margin:8px 0 14px">仅适用于支持参考音频的 Base / Voice Cloning 服务。上传参考音频并填写其准确文本，保存后可重复调用。</div><div class="test-config"><div><label>音色名称</label><input id="ttsProfileName" placeholder="例如：我的播报音色"></div><div><label>参考音频</label><input id="ttsRefAudio" type="file" accept="audio/*"></div></div><div style="margin-top:12px"><label>参考音频对应文本</label><textarea id="ttsRefText" style="width:100%;min-height:80px;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit" placeholder="准确填写参考音频中说出的内容"></textarea></div><div class="actions"><button class="btn secondary" onclick="saveTTSVoice()">保存参考音色</button><select id="ttsProfileSelect" style="min-width:220px" onchange="loadTTSProfileText()"><option value="">选择已保存的参考音色</option></select><button class="btn" onclick="runTTSClone()">使用参考音色生成</button></div><div id="ttsProfileList" class="sub" style="margin-top:10px"></div><div id="ttsCloneError" class="sub" style="display:none;color:#b42318;margin-top:10px"></div><audio id="ttsCloneAudio" controls style="display:none;width:100%;margin-top:14px"></audio></section>
+<section class="panel"><div class="panel-title">流式语音生成</div><div class="sub" style="margin:8px 0 14px">通过 SSE 接收增量 PCM 音频块并实时播放。要求上游部署支持流式 TTS（例如 SGLang-Omni）。</div><div class="test-config"><div><label>流式模式</label><select id="ttsStreamMode"><option value="preset">预设音色</option><option value="design">自定义音色设计</option><option value="clone">参考音色克隆</option></select></div><div><label>流式音色</label><select id="ttsStreamVoice"><option>vivian</option><option>serena</option><option>uncle_fu</option><option>dylan</option><option>eric</option><option>ryan</option><option>aiden</option><option>ono_anna</option><option>sohee</option></select></div><div><label>采样语言</label><select id="ttsStreamLanguage"><option value="Auto">自动识别</option><option value="Chinese">中文</option><option value="English">英语</option><option value="Japanese">日语</option><option value="Korean">韩语</option></select></div></div><div style="margin-top:12px"><label>音色描述（仅设计模式）</label><input id="ttsStreamInstructions" placeholder="温暖自然的成年女性声音，语速适中"></div><div class="actions"><button class="btn" id="ttsStreamRun" onclick="runTTSStream()">开始流式生成</button><button class="btn secondary" id="ttsStreamStop" onclick="stopTTSStream()" disabled>停止播放</button></div><div id="ttsStreamStatus" class="sub" style="margin-top:10px">等待开始</div></section>
 <section class="panel" id="ttsResult" style="display:none"><div class="panel-title">生成结果</div><div class="metric-row" id="ttsMetrics" style="margin-top:14px"></div><audio id="ttsAudio" controls style="width:100%;margin-top:18px"></audio><div class="actions"><a id="ttsDownload" class="btn secondary" style="text-decoration:none">下载音频</a></div></section>
 </div>
 <div class="content" id="embeddingView" style="display:none">
@@ -993,10 +1197,19 @@ async function runQuickSimilarity(){
  finally{button.disabled=false;button.textContent='比较相似度　→'}
 }
 function isTTSModel(m){return /qwen.*tts|(^|[/_-])tts([/_-]|$)/i.test(String(m||''))}
-function refreshTTSModels(){const a=(window.modelAssets||[]).find(x=>String(x.id)===$('ttsAsset').value);$('ttsModel').innerHTML=(a?.models||[]).filter(m=>isTTSModel(m.id)).map(m=>'<option>'+esc(m.id)+'</option>').join('')}
+function refreshTTSModels(){const a=(window.modelAssets||[]).find(x=>String(x.id)===$('ttsAsset').value);$('ttsModel').innerHTML=(a?.models||[]).filter(m=>isTTSModel(m.id)).map(m=>'<option>'+esc(m.id)+'</option>').join('');refreshTTSProfiles()}
 function openTTSTest(id){switchView('tts');$('ttsAsset').value=String(id);refreshTTSModels();$('ttsResult').style.display='none'}
 function switchTTSMode(){const design=$('ttsMode').value==='design';$('ttsVoiceField').style.display=design?'none':'block';$('ttsDesignField').style.display=design?'block':'none'}
 async function runTTS(){const asset_id=Number($('ttsAsset').value),model=$('ttsModel').value,input=$('ttsInput').value.trim(),speed=Number($('ttsSpeed').value),mode=$('ttsMode').value,instructions=$('ttsInstructions').value.trim();if(!asset_id||!model||!input){alert('请选择 TTS 模型并填写文本');return}if(mode==='design'&&!instructions){alert('请填写音色设计描述');return}if(speed<0.25||speed>4){alert('语速范围为 0.25～4');return}const b=$('ttsRun');b.disabled=true;b.textContent='正在生成…';$('ttsError').style.display='none';$('ttsResult').style.display='none';try{const r=await fetch('/api/tts/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id,model,input,mode,voice:$('ttsVoice').value||'vivian',language:$('ttsLanguage').value,instructions:mode==='design'?instructions:null,response_format:$('ttsFormat').value,speed,api_key:$('ttsApiKey').value||null})});if(!r.ok){let d={};try{d=await r.json()}catch(e){}throw Error(d.detail||'TTS 请求失败：HTTP '+r.status)}const blob=await r.blob(),url=URL.createObjectURL(blob);$('ttsAudio').src=url;$('ttsDownload').href=url;$('ttsDownload').download='tts-output.'+$('ttsFormat').value;const latency=r.headers.get('X-TTS-Latency-Ms')||'—';$('ttsMetrics').innerHTML=[['接口耗时',latency+' ms'],['音频大小',(blob.size/1024).toFixed(1)+' KB'],['格式',blob.type||$('ttsFormat').value]].map(x=>'<div class="metric"><span class="sub">'+esc(x[0])+'</span><strong>'+esc(x[1])+'</strong></div>').join('');$('ttsResult').style.display='block'}catch(e){$('ttsError').textContent=e.message;$('ttsError').style.display='block'}finally{b.disabled=false;b.textContent='生成语音　→'}}
+let ttsAudioContext=null,ttsNextPlayTime=0,ttsStreamAbort=null,ttsActiveSources=[];
+async function refreshTTSProfiles(){const asset_id=Number($('ttsAsset').value),model=$('ttsModel').value;if(!asset_id||!model)return;try{const r=await fetch('/api/tts/voices?asset_id='+asset_id+'&model='+encodeURIComponent(model));if(!r.ok)throw Error((await r.json()).detail||'加载参考音色失败');const rows=await r.json();$('ttsProfileSelect').innerHTML='<option value="">选择已保存的参考音色</option>'+rows.map(x=>'<option value="'+x.id+'">'+esc(x.name)+'</option>').join('');$('ttsProfileList').innerHTML=rows.length?rows.map(x=>'<div style="display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid #edf0f4"><span>'+esc(x.name)+' <span class="sub">('+esc(x.model)+')</span></span><button class="btn secondary" style="padding:4px 9px" onclick="deleteTTSVoice('+x.id+')">删除</button></div>').join(''):'暂无已保存的参考音色'}catch(e){$('ttsProfileList').textContent=e.message}}
+async function saveTTSVoice(){const asset_id=Number($('ttsAsset').value),model=$('ttsModel').value,file=$('ttsRefAudio').files[0],name=$('ttsProfileName').value.trim(),ref_text=$('ttsRefText').value.trim();$('ttsCloneError').style.display='none';if(!asset_id||!model||!file||!name||!ref_text){$('ttsCloneError').textContent='请填写音色名称、参考音频和参考文本';$('ttsCloneError').style.display='block';return}if(file.size>15*1024*1024){$('ttsCloneError').textContent='参考音频不能超过 15 MB';$('ttsCloneError').style.display='block';return}const fd=new FormData();fd.append('asset_id',asset_id);fd.append('model',model);fd.append('name',name);fd.append('ref_text',ref_text);fd.append('audio',file);try{const r=await fetch('/api/tts/voices',{method:'POST',body:fd});const d=await r.json();if(!r.ok)throw Error(d.detail||'保存参考音色失败');await refreshTTSProfiles();$('ttsProfileSelect').value=String(d.id);$('ttsCloneError').textContent='参考音色已保存';$('ttsCloneError').style.display='block'}catch(e){$('ttsCloneError').textContent=e.message;$('ttsCloneError').style.display='block'}}
+async function deleteTTSVoice(id){if(!confirm('确定删除该参考音色及其上传音频吗？'))return;const r=await fetch('/api/tts/voices/'+id,{method:'DELETE'});const d=await r.json();if(!r.ok){alert(d.detail||'删除失败');return}await refreshTTSProfiles()}
+function loadTTSProfileText(){const opt=$('ttsProfileSelect').selectedOptions[0];if(opt&&opt.value)$('ttsStreamMode').value='clone'}
+async function runTTSClone(){const asset_id=Number($('ttsAsset').value),model=$('ttsModel').value,profile_id=Number($('ttsProfileSelect').value),input=$('ttsInput').value.trim();if(!profile_id){alert('请先上传并保存参考音色');return}if(!input){alert('请填写待合成文本');return}const b=$('ttsCloneError');b.style.display='none';try{const r=await fetch('/api/tts/clone',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id,model,profile_id,input,language:$('ttsLanguage').value,response_format:'wav',speed:Number($('ttsSpeed').value),api_key:$('ttsApiKey').value||null})});if(!r.ok){let d={};try{d=await r.json()}catch(e){}throw Error(d.detail||'声音克隆失败 HTTP '+r.status)}const blob=await r.blob();$('ttsCloneAudio').src=URL.createObjectURL(blob);$('ttsCloneAudio').style.display='block';b.textContent='克隆语音生成成功（'+(blob.size/1024).toFixed(1)+' KB）';b.style.display='block'}catch(e){b.textContent=e.message;b.style.display='block'}}
+function stopTTSStream(){if(ttsStreamAbort)ttsStreamAbort.abort();ttsActiveSources.forEach(x=>{try{x.stop()}catch(e){}});ttsActiveSources=[];$('ttsStreamStatus').textContent='已停止';$('ttsStreamStop').disabled=true;$('ttsStreamRun').disabled=false}
+function queueTTSPCM(base64Audio,sampleRate,channels){const raw=atob(base64Audio),frames=Math.floor(raw.length/2/channels);if(!frames)return;const buffer=ttsAudioContext.createBuffer(channels,frames,sampleRate);for(let c=0;c<channels;c++){const channel=buffer.getChannelData(c);for(let i=0;i<frames;i++){const offset=(i*channels+c)*2;let value=raw.charCodeAt(offset)|(raw.charCodeAt(offset+1)<<8);if(value>=32768)value-=65536;channel[i]=value/32768}}const source=ttsAudioContext.createBufferSource();source.buffer=buffer;source.connect(ttsAudioContext.destination);const start=Math.max(ttsNextPlayTime,ttsAudioContext.currentTime+0.03);source.start(start);ttsNextPlayTime=start+buffer.duration;ttsActiveSources.push(source);source.onended=()=>{ttsActiveSources=ttsActiveSources.filter(x=>x!==source)}}
+async function runTTSStream(){const asset_id=Number($('ttsAsset').value),model=$('ttsModel').value,input=$('ttsInput').value.trim(),mode=$('ttsStreamMode').value;if(!asset_id||!model||!input){alert('请选择模型并填写文本');return}if(mode==='design'&&!$('ttsStreamInstructions').value.trim()){alert('请填写音色描述');return}if(mode==='clone'&&!Number($('ttsProfileSelect').value)){alert('请先保存并选择参考音色');return}stopTTSStream();ttsStreamAbort=new AbortController();$('ttsStreamRun').disabled=true;$('ttsStreamStop').disabled=false;$('ttsStreamStatus').textContent='正在连接流式接口…';try{const AudioCtx=window.AudioContext||window.webkitAudioContext;if(!AudioCtx)throw Error('当前浏览器不支持 Web Audio API');ttsAudioContext=new AudioCtx();await ttsAudioContext.resume();ttsNextPlayTime=ttsAudioContext.currentTime+0.05;const body={asset_id,model,input,mode,voice:$('ttsStreamVoice').value,profile_id:mode==='clone'?Number($('ttsProfileSelect').value):null,language:$('ttsStreamLanguage').value,instructions:$('ttsStreamInstructions').value.trim()||null,api_key:$('ttsApiKey').value||null};const r=await fetch('/api/tts/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:ttsStreamAbort.signal});if(!r.ok)throw Error((await r.text()).slice(0,1500));const reader=r.body.getReader(),decoder=new TextDecoder();let pending='',sampleRate=Number(r.headers.get('X-Sample-Rate'))||24000,channels=Number(r.headers.get('X-Channels'))||1,done=false,received=0;while(!done){const part=await reader.read();done=part.done;pending+=decoder.decode(part.value||new Uint8Array(),{stream:!done});let split;while((split=pending.indexOf('\n\n'))>=0){const frame=pending.slice(0,split);pending=pending.slice(split+2);const data=frame.split('\n').filter(x=>x.startsWith('data:')).map(x=>x.slice(5).trim()).join('\n');if(!data)continue;const event=JSON.parse(data);if(event.type==='speech.audio.delta'){queueTTSPCM(event.audio,sampleRate,channels);received++}else if(event.type==='speech.audio.error'||event.type==='error')throw Error(event.message||event.error?.message||'流式合成失败');else if(event.type==='speech.audio.done')$('ttsStreamStatus').textContent='生成完成，已接收 '+received+' 个音频块，时长 '+(event.duration??'—')+' 秒'} }if(!received)throw Error('流结束但没有收到音频数据，请确认服务端 SSE 事件协议');if($('ttsStreamStatus').textContent.startsWith('正在'))$('ttsStreamStatus').textContent='音频流接收完成，共 '+received+' 个音频块'}catch(e){if(e.name!=='AbortError')$('ttsStreamStatus').textContent='流式生成失败：'+e.message}finally{$('ttsStreamRun').disabled=false;$('ttsStreamStop').disabled=true;ttsStreamAbort=null}}
 function switchEmbeddingMode(){const mode=$('embeddingMode').value;$('embeddingSimilarityPanel').style.display=mode==='similarity'?'block':'none';$('embeddingRetrievalPanel').style.display=mode==='retrieval'?'block':'none';$('embeddingPerformancePanel').style.display=mode==='performance'?'block':'none';$('embeddingResult').style.display='none';$('embeddingError').style.display='none'}
 function renderEmbeddingMetrics(items){$('embeddingMetrics').innerHTML=items.map(x=>'<div class="metric"><span class="sub">'+esc(x[0])+'</span><strong>'+esc(x[1])+'</strong></div>').join('')}
 async function runEmbeddingEvaluation(){
