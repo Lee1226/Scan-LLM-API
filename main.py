@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import mimetypes
 import ipaddress
 from contextlib import contextmanager
 import json
@@ -812,6 +810,48 @@ def _tts_headers(api_key: str | None) -> dict[str, str]:
     if api_key and api_key.strip():
         headers["Authorization"] = "Bearer " + api_key.strip()
     return headers
+
+
+@app.get("/api/tts/favorites")
+async def list_tts_voice_favorites(asset_id: int, model: str) -> list[dict[str, Any]]:
+    _tts_asset_and_model(asset_id, model)
+    with database() as conn:
+        rows = conn.execute(
+            "SELECT id,asset_id,model,voice,name,created_at FROM tts_voice_favorites WHERE asset_id=? AND model=? ORDER BY id DESC",
+            (asset_id, model)
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.post("/api/tts/favorites")
+async def create_tts_voice_favorite(request: TTSVoiceFavoriteRequest) -> dict[str, Any]:
+    _tts_asset_and_model(request.asset_id, request.model)
+    if request.voice not in TTS_PRESET_VOICES:
+        raise HTTPException(400, "不支持的 Qwen3-TTS 预设音色")
+    name = (request.name or "").strip() or request.voice
+    created = datetime.now(timezone.utc).isoformat()
+    with database() as conn:
+        try:
+            cur = conn.execute(
+                "INSERT INTO tts_voice_favorites(asset_id,model,voice,name,created_at) VALUES(?,?,?,?,?)",
+                (request.asset_id, request.model, request.voice, name, created)
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "该预设音色已经收藏")
+        row = conn.execute(
+            "SELECT id,asset_id,model,voice,name,created_at FROM tts_voice_favorites WHERE id=?",
+            (cur.lastrowid,)
+        ).fetchone()
+    return dict(row)
+
+
+@app.delete("/api/tts/favorites/{favorite_id}")
+async def delete_tts_voice_favorite(favorite_id: int) -> dict[str, str]:
+    with database() as conn:
+        cur = conn.execute("DELETE FROM tts_voice_favorites WHERE id=?", (favorite_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "收藏音色不存在")
+    return {"status": "deleted"}
 
 
 @app.post("/api/tts/stream")
