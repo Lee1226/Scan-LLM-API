@@ -72,12 +72,22 @@ class TTSStreamRequest(BaseModel):
     asset_id: int = Field(ge=1)
     model: str = Field(min_length=1, max_length=512)
     input: str = Field(min_length=1, max_length=10000)
-    mode: Literal["preset", "design", "clone"] = "preset"
-    voice: str | None = Field(default="vivian", min_length=1, max_length=128)
-    profile_id: int | None = Field(default=None, ge=1)
+    voice: str = Field(default="vivian", min_length=1, max_length=128)
     language: str = Field(default="Auto", min_length=1, max_length=64)
-    instructions: str | None = Field(default=None, max_length=2000)
     api_key: str | None = Field(default=None, max_length=4096)
+
+
+TTS_PRESET_VOICES = {
+    "aiden", "dylan", "eric", "ono_anna", "ryan",
+    "serena", "sohee", "uncle_fu", "vivian",
+}
+
+
+class TTSVoiceFavoriteRequest(BaseModel):
+    asset_id: int = Field(ge=1)
+    model: str = Field(min_length=1, max_length=512)
+    voice: str = Field(min_length=1, max_length=128)
+    name: str | None = Field(default=None, max_length=80)
 
 
 class EmbeddingTestRequest(BaseModel):
@@ -157,6 +167,18 @@ def init_database() -> None:
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tts_voice_profiles_asset ON tts_voice_profiles(asset_id)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tts_voice_favorites (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                asset_id INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                voice TEXT NOT NULL,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(asset_id, model, voice)
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tts_voice_favorites_asset ON tts_voice_favorites(asset_id, model)")
 
 
 def asset_from_row(row: sqlite3.Row) -> dict[str, Any]:
@@ -767,19 +789,14 @@ async def tts_generate(request: TTSSpeechRequest) -> Response:
     headers = {"Accept": "audio/*, application/octet-stream", "Content-Type": "application/json"}
     if request.api_key and request.api_key.strip():
         headers["Authorization"] = "Bearer " + request.api_key.strip()
-    if request.mode == "design" and not (request.instructions or "").strip():
-        raise HTTPException(400, "音色设计模式必须填写声音描述")
+    voice = request.voice or "vivian"
+    if voice not in TTS_PRESET_VOICES:
+        raise HTTPException(400, "当前 CustomVoice 模型仅支持内置预设音色")
     payload = {"model": request.model, "input": request.input,
-               "response_format": request.response_format, "speed": request.speed}
-    if request.mode == "preset":
-        payload["voice"] = request.voice or "vivian"
-    else:
-        # OpenAI-compatible TTS extensions may expose natural-language voice instructions.
-        # The upstream server must support this field; do not silently emulate voice design.
-        payload["task_type"] = "VoiceDesign"
-        payload["instructions"] = request.instructions.strip()
-        if request.language and request.language != "Auto":
-            payload["language"] = request.language
+               "voice": voice, "response_format": request.response_format,
+               "speed": request.speed}
+    if request.language and request.language != "Auto":
+        payload["language"] = request.language
     started = time.perf_counter()
     try:
         timeout = httpx.Timeout(connect=10.0, read=240.0, write=30.0, pool=10.0)
@@ -900,6 +917,48 @@ async def delete_tts_voice_profile(profile_id: int) -> dict[str, str]:
     return {"status": "deleted"}
 
 
+@app.get("/api/tts/favorites")
+async def list_tts_voice_favorites(asset_id: int, model: str) -> list[dict[str, Any]]:
+    _tts_asset_and_model(asset_id, model)
+    with database() as conn:
+        rows = conn.execute(
+            "SELECT id,asset_id,model,voice,name,created_at FROM tts_voice_favorites WHERE asset_id=? AND model=? ORDER BY id DESC",
+            (asset_id, model)
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.post("/api/tts/favorites")
+async def create_tts_voice_favorite(request: TTSVoiceFavoriteRequest) -> dict[str, Any]:
+    _tts_asset_and_model(request.asset_id, request.model)
+    if request.voice not in TTS_PRESET_VOICES:
+        raise HTTPException(400, "不支持的 Qwen3-TTS 预设音色")
+    name = (request.name or "").strip() or request.voice
+    created = datetime.now(timezone.utc).isoformat()
+    with database() as conn:
+        try:
+            cur = conn.execute(
+                "INSERT INTO tts_voice_favorites(asset_id,model,voice,name,created_at) VALUES(?,?,?,?,?)",
+                (request.asset_id, request.model, request.voice, name, created)
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "该预设音色已经收藏")
+        row = conn.execute(
+            "SELECT id,asset_id,model,voice,name,created_at FROM tts_voice_favorites WHERE id=?",
+            (cur.lastrowid,)
+        ).fetchone()
+    return dict(row)
+
+
+@app.delete("/api/tts/favorites/{favorite_id}")
+async def delete_tts_voice_favorite(favorite_id: int) -> dict[str, str]:
+    with database() as conn:
+        cur = conn.execute("DELETE FROM tts_voice_favorites WHERE id=?", (favorite_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "收藏音色不存在")
+    return {"status": "deleted"}
+
+
 @app.post("/api/tts/clone")
 async def tts_clone(request: TTSCloneRequest) -> Response:
     asset, base_url = _tts_asset_and_model(request.asset_id, request.model)
@@ -932,22 +991,11 @@ async def tts_clone(request: TTSCloneRequest) -> Response:
 @app.post("/api/tts/stream")
 async def tts_stream(request: TTSStreamRequest) -> StreamingResponse:
     asset, base_url = _tts_asset_and_model(request.asset_id, request.model)
+    if request.voice not in TTS_PRESET_VOICES:
+        raise HTTPException(400, "当前 CustomVoice 模型仅支持内置预设音色")
     payload: dict[str, Any] = {"model": request.model, "input": request.input,
-                               "stream_format": "sse", "response_format": "pcm"}
-    if request.mode == "preset":
-        payload["voice"] = request.voice or "vivian"
-    elif request.mode == "design":
-        if not (request.instructions or "").strip():
-            raise HTTPException(400, "音色设计模式必须填写声音描述")
-        payload.update(task_type="VoiceDesign", instructions=request.instructions.strip())
-    else:
-        if not request.profile_id:
-            raise HTTPException(400, "声音克隆模式请选择已保存的参考音色")
-        profile = _get_voice_profile(request.profile_id, request.asset_id, request.model)
-        audio = Path(profile["audio_path"]).read_bytes()
-        data_url = f"data:{profile['mime_type']};base64," + base64.b64encode(audio).decode("ascii")
-        payload["voice"] = "default"
-        payload["references"] = [{"audio_path": data_url, "text": profile["ref_text"]}]
+                               "voice": request.voice, "stream_format": "sse",
+                               "response_format": "pcm"}
     if request.language and request.language != "Auto":
         payload["language"] = request.language
 
