@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 import httpx
-from fastapi import FastAPI, HTTPException, File, Form, UploadFile
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse, Response
 from pydantic import BaseModel, Field
 
@@ -48,22 +48,9 @@ class TTSSpeechRequest(BaseModel):
     asset_id: int = Field(ge=1)
     model: str = Field(min_length=1, max_length=512)
     input: str = Field(min_length=1, max_length=10000)
-    mode: Literal["preset", "design"] = "preset"
-    voice: str | None = Field(default="vivian", min_length=1, max_length=128)
+    voice: str = Field(default="vivian", min_length=1, max_length=128)
     language: str = Field(default="Auto", min_length=1, max_length=64)
-    instructions: str | None = Field(default=None, max_length=2000)
     response_format: Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] = "mp3"
-    speed: float = Field(default=1.0, ge=0.25, le=4.0)
-    api_key: str | None = Field(default=None, max_length=4096)
-
-
-class TTSCloneRequest(BaseModel):
-    asset_id: int = Field(ge=1)
-    model: str = Field(min_length=1, max_length=512)
-    profile_id: int = Field(ge=1)
-    input: str = Field(min_length=1, max_length=10000)
-    language: str = Field(default="Auto", min_length=1, max_length=64)
-    response_format: Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] = "wav"
     speed: float = Field(default=1.0, ge=0.25, le=4.0)
     api_key: str | None = Field(default=None, max_length=4096)
 
@@ -155,18 +142,6 @@ def init_database() -> None:
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_model_assets_host_port ON model_assets(host, port)")
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS tts_voice_profiles (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                asset_id INTEGER NOT NULL,
-                model TEXT NOT NULL,
-                name TEXT NOT NULL,
-                ref_text TEXT NOT NULL,
-                audio_path TEXT NOT NULL,
-                mime_type TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-        """)
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_tts_voice_profiles_asset ON tts_voice_profiles(asset_id)")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS tts_voice_favorites (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -789,7 +764,7 @@ async def tts_generate(request: TTSSpeechRequest) -> Response:
     headers = {"Accept": "audio/*, application/octet-stream", "Content-Type": "application/json"}
     if request.api_key and request.api_key.strip():
         headers["Authorization"] = "Bearer " + request.api_key.strip()
-    voice = request.voice or "vivian"
+    voice = request.voice
     if voice not in TTS_PRESET_VOICES:
         raise HTTPException(400, "当前 CustomVoice 模型仅支持内置预设音色")
     payload = {"model": request.model, "input": request.input,
@@ -837,155 +812,6 @@ def _tts_headers(api_key: str | None) -> dict[str, str]:
     if api_key and api_key.strip():
         headers["Authorization"] = "Bearer " + api_key.strip()
     return headers
-
-
-def _get_voice_profile(profile_id: int, asset_id: int, model: str | None = None) -> dict[str, Any]:
-    with database() as conn:
-        row = conn.execute("SELECT * FROM tts_voice_profiles WHERE id=? AND asset_id=?",
-                           (profile_id, asset_id)).fetchone()
-    if not row:
-        raise HTTPException(404, "参考音色不存在或不属于当前模型资产")
-    profile = dict(row)
-    if model and profile["model"] != model:
-        raise HTTPException(400, "该参考音色是为其他模型创建的，请重新上传参考音频")
-    path = Path(profile["audio_path"])
-    if not path.is_file():
-        raise HTTPException(404, "参考音频文件不存在，请重新上传")
-    return profile
-
-
-@app.post("/api/tts/voices")
-async def create_tts_voice_profile(
-    asset_id: int = Form(...), model: str = Form(...), name: str = Form(...),
-    ref_text: str = Form(...), audio: UploadFile = File(...)
-) -> dict[str, Any]:
-    _tts_asset_and_model(asset_id, model)
-    if not name.strip() or not ref_text.strip():
-        raise HTTPException(400, "请填写音色名称和参考音频对应的文本")
-    content = await audio.read(15 * 1024 * 1024 + 1)
-    if not content or len(content) > 15 * 1024 * 1024:
-        raise HTTPException(400, "参考音频不能为空，且不能超过 15 MB")
-    mime = audio.content_type or mimetypes.guess_type(audio.filename or "")[0] or "application/octet-stream"
-    if not (mime.startswith("audio/") or mime in {"application/octet-stream"}):
-        raise HTTPException(400, "请上传音频文件")
-    ext = Path(audio.filename or "reference.wav").suffix.lower()
-    if ext not in {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac"}:
-        ext = mimetypes.guess_extension(mime) or ".audio"
-    folder = DB_PATH.parent / "tts_voices"
-    folder.mkdir(parents=True, exist_ok=True)
-    filename = f"{uuid.uuid4().hex}{ext}"
-    path = folder / filename
-    path.write_bytes(content)
-    created = datetime.now(timezone.utc).isoformat()
-    try:
-        with database() as conn:
-            cur = conn.execute(
-                "INSERT INTO tts_voice_profiles(asset_id,model,name,ref_text,audio_path,mime_type,created_at) VALUES(?,?,?,?,?,?,?)",
-                (asset_id, model, name.strip(), ref_text.strip(), str(path), mime, created))
-            profile_id = cur.lastrowid
-    except Exception:
-        path.unlink(missing_ok=True)
-        raise
-    return {"id": profile_id, "asset_id": asset_id, "model": model, "name": name.strip(),
-            "ref_text": ref_text.strip(), "created_at": created, "size_bytes": len(content)}
-
-
-@app.get("/api/tts/voices")
-async def list_tts_voice_profiles(asset_id: int, model: str | None = None) -> list[dict[str, Any]]:
-    if model:
-        _tts_asset_and_model(asset_id, model)
-    elif not get_model_asset(asset_id):
-        raise HTTPException(404, "模型资产不存在或已被删除")
-    with database() as conn:
-        if model:
-            rows = conn.execute("SELECT id,asset_id,model,name,ref_text,mime_type,created_at FROM tts_voice_profiles WHERE asset_id=? AND model=? ORDER BY id DESC",
-                                (asset_id, model)).fetchall()
-        else:
-            rows = conn.execute("SELECT id,asset_id,model,name,ref_text,mime_type,created_at FROM tts_voice_profiles WHERE asset_id=? ORDER BY id DESC",
-                                (asset_id,)).fetchall()
-    return [dict(row) for row in rows]
-
-
-@app.delete("/api/tts/voices/{profile_id}")
-async def delete_tts_voice_profile(profile_id: int) -> dict[str, str]:
-    with database() as conn:
-        row = conn.execute("SELECT audio_path FROM tts_voice_profiles WHERE id=?", (profile_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "参考音色不存在")
-        conn.execute("DELETE FROM tts_voice_profiles WHERE id=?", (profile_id,))
-    Path(row["audio_path"]).unlink(missing_ok=True)
-    return {"status": "deleted"}
-
-
-@app.get("/api/tts/favorites")
-async def list_tts_voice_favorites(asset_id: int, model: str) -> list[dict[str, Any]]:
-    _tts_asset_and_model(asset_id, model)
-    with database() as conn:
-        rows = conn.execute(
-            "SELECT id,asset_id,model,voice,name,created_at FROM tts_voice_favorites WHERE asset_id=? AND model=? ORDER BY id DESC",
-            (asset_id, model)
-        ).fetchall()
-    return [dict(row) for row in rows]
-
-
-@app.post("/api/tts/favorites")
-async def create_tts_voice_favorite(request: TTSVoiceFavoriteRequest) -> dict[str, Any]:
-    _tts_asset_and_model(request.asset_id, request.model)
-    if request.voice not in TTS_PRESET_VOICES:
-        raise HTTPException(400, "不支持的 Qwen3-TTS 预设音色")
-    name = (request.name or "").strip() or request.voice
-    created = datetime.now(timezone.utc).isoformat()
-    with database() as conn:
-        try:
-            cur = conn.execute(
-                "INSERT INTO tts_voice_favorites(asset_id,model,voice,name,created_at) VALUES(?,?,?,?,?)",
-                (request.asset_id, request.model, request.voice, name, created)
-            )
-        except sqlite3.IntegrityError:
-            raise HTTPException(409, "该预设音色已经收藏")
-        row = conn.execute(
-            "SELECT id,asset_id,model,voice,name,created_at FROM tts_voice_favorites WHERE id=?",
-            (cur.lastrowid,)
-        ).fetchone()
-    return dict(row)
-
-
-@app.delete("/api/tts/favorites/{favorite_id}")
-async def delete_tts_voice_favorite(favorite_id: int) -> dict[str, str]:
-    with database() as conn:
-        cur = conn.execute("DELETE FROM tts_voice_favorites WHERE id=?", (favorite_id,))
-        if cur.rowcount == 0:
-            raise HTTPException(404, "收藏音色不存在")
-    return {"status": "deleted"}
-
-
-@app.post("/api/tts/clone")
-async def tts_clone(request: TTSCloneRequest) -> Response:
-    asset, base_url = _tts_asset_and_model(request.asset_id, request.model)
-    profile = _get_voice_profile(request.profile_id, request.asset_id, request.model)
-    audio = Path(profile["audio_path"]).read_bytes()
-    data_url = f"data:{profile['mime_type']};base64," + base64.b64encode(audio).decode("ascii")
-    payload = {"model": request.model, "input": request.input, "voice": "default",
-               "language": request.language, "response_format": request.response_format,
-               "speed": request.speed,
-               "references": [{"audio_path": data_url, "text": profile["ref_text"]}]}
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=240, write=30, pool=10),
-                                     follow_redirects=False, verify=False) as client:
-            upstream = await client.post(base_url + "/v1/audio/speech",
-                                         headers=_tts_headers(request.api_key), json=payload)
-    except httpx.TimeoutException as exc:
-        raise HTTPException(504, "声音克隆请求超时") from exc
-    except httpx.HTTPError as exc:
-        raise HTTPException(502, f"连接声音克隆接口失败：{str(exc)[:500]}") from exc
-    if not upstream.is_success:
-        raise HTTPException(upstream.status_code if upstream.status_code < 500 else 502,
-                            f"声音克隆接口返回 HTTP {upstream.status_code}: {upstream.text[:2500]}")
-    content_type = upstream.headers.get("content-type", "application/octet-stream").split(";")[0]
-    if not content_type.startswith("audio/") and content_type != "application/octet-stream":
-        raise HTTPException(502, "声音克隆接口未返回音频数据")
-    return Response(upstream.content, media_type=content_type,
-                    headers={"X-TTS-Bytes": str(len(upstream.content))})
 
 
 @app.post("/api/tts/stream")
