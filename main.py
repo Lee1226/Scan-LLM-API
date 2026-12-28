@@ -46,7 +46,10 @@ class TTSSpeechRequest(BaseModel):
     asset_id: int = Field(ge=1)
     model: str = Field(min_length=1, max_length=512)
     input: str = Field(min_length=1, max_length=10000)
-    voice: str = Field(default="vivian", min_length=1, max_length=128)
+    mode: Literal["preset", "design"] = "preset"
+    voice: str | None = Field(default="vivian", min_length=1, max_length=128)
+    language: str = Field(default="Auto", min_length=1, max_length=64)
+    instructions: str | None = Field(default=None, max_length=2000)
     response_format: Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] = "mp3"
     speed: float = Field(default=1.0, ge=0.25, le=4.0)
     api_key: str | None = Field(default=None, max_length=4096)
@@ -726,8 +729,18 @@ async def tts_generate(request: TTSSpeechRequest) -> Response:
     headers = {"Accept": "audio/*, application/octet-stream", "Content-Type": "application/json"}
     if request.api_key and request.api_key.strip():
         headers["Authorization"] = "Bearer " + request.api_key.strip()
-    payload = {"model": request.model, "input": request.input, "voice": request.voice,
+    if request.mode == "design" and not (request.instructions or "").strip():
+        raise HTTPException(400, "音色设计模式必须填写声音描述")
+    payload = {"model": request.model, "input": request.input,
                "response_format": request.response_format, "speed": request.speed}
+    if request.mode == "preset":
+        payload["voice"] = request.voice or "vivian"
+    else:
+        # OpenAI-compatible TTS extensions may expose natural-language voice instructions.
+        # The upstream server must support this field; do not silently emulate voice design.
+        payload["instructions"] = request.instructions.strip()
+        if request.language and request.language != "Auto":
+            payload["language"] = request.language
     started = time.perf_counter()
     try:
         timeout = httpx.Timeout(connect=10.0, read=240.0, write=30.0, pool=10.0)
@@ -867,8 +880,9 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 <div class="heading"><div><h1>TTS 语音评测</h1><div class="sub">文本转语音基础测试，支持试听、下载和耗时统计。</div></div></div>
 <section class="panel"><div class="panel-title">模型配置</div><div class="test-config" style="margin-top:14px"><div><label>模型资产</label><select id="ttsAsset" onchange="refreshTTSModels()"></select></div><div><label>TTS 模型</label><select id="ttsModel"></select></div><div><label>API Key（可选）</label><input id="ttsApiKey" type="password"></div></div></section>
 <section class="panel"><div class="panel-title">语音生成</div><div style="margin-top:14px"><label>待合成文本</label><textarea id="ttsInput" style="width:100%;min-height:140px;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit">你好，欢迎使用 Qwen3-TTS 语音合成测试平台。</textarea></div>
-<div class="test-config" style="margin-top:14px"><div><label>音色</label><select id="ttsVoice"><option value="vivian" selected>vivian</option><option value="serena">serena</option><option value="aiden">aiden</option><option value="dylan">dylan</option><option value="eric">eric</option><option value="ono_anna">ono_anna</option><option value="ryan">ryan</option><option value="sohee">sohee</option><option value="uncle_fu">uncle_fu</option></select></div><div><label>音频格式</label><select id="ttsFormat"><option>mp3</option><option>wav</option><option>opus</option><option>aac</option><option>flac</option></select></div><div><label>语速</label><input id="ttsSpeed" type="number" min="0.25" max="4" step="0.05" value="1"></div></div>
-<div class="sub" style="margin-top:9px;font-size:11px">调用 /v1/audio/speech。音色和参数是否支持取决于实际部署；协议不兼容时会显示接口错误。</div>
+<div class="test-config" style="margin-top:14px"><div><label>生成模式</label><select id="ttsMode" onchange="switchTTSMode()"><option value="preset">预设音色</option><option value="design">自定义音色设计</option></select></div><div id="ttsVoiceField"><label>预设音色</label><select id="ttsVoice"><option value="vivian" selected>vivian</option><option value="serena">serena</option><option value="aiden">aiden</option><option value="dylan">dylan</option><option value="eric">eric</option><option value="ono_anna">ono_anna</option><option value="ryan">ryan</option><option value="sohee">sohee</option><option value="uncle_fu">uncle_fu</option></select></div><div><label>语言</label><select id="ttsLanguage"><option value="Auto">自动识别</option><option value="Chinese">中文</option><option value="English">英语</option><option value="Japanese">日语</option><option value="Korean">韩语</option><option value="German">德语</option><option value="French">法语</option><option value="Spanish">西班牙语</option><option value="Italian">意大利语</option><option value="Portuguese">葡萄牙语</option><option value="Russian">俄语</option></select></div><div><label>音频格式</label><select id="ttsFormat"><option>mp3</option><option>wav</option><option>opus</option><option>aac</option><option>flac</option></select></div><div><label>语速</label><input id="ttsSpeed" type="number" min="0.25" max="4" step="0.05" value="1"></div></div>
+<div id="ttsDesignField" style="display:none;margin-top:14px"><label>音色设计描述</label><textarea id="ttsInstructions" style="width:100%;min-height:100px;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit" placeholder="例如：温暖、沉稳的成年男性声音，中低音，语速适中，吐字清晰，带有自然亲切的播音感。"></textarea><div class="sub" style="margin-top:6px;font-size:11px">用自然语言描述希望生成的声音特征。需要选择支持 VoiceDesign / instructions 的模型和服务端协议。</div></div>
+<div class="sub" style="margin-top:9px;font-size:11px">预设音色通过 /v1/audio/speech 生成；自定义音色设计会额外发送 instructions 和 language 字段。若服务端不支持这些扩展参数，将返回对应错误，不会伪装成已支持。</div>
 <div class="actions"><button class="btn" id="ttsRun" onclick="runTTS()">生成语音　→</button></div><div id="ttsError" class="sub" style="display:none;color:#b42318;margin-top:12px"></div></section>
 <section class="panel" id="ttsResult" style="display:none"><div class="panel-title">生成结果</div><div class="metric-row" id="ttsMetrics" style="margin-top:14px"></div><audio id="ttsAudio" controls style="width:100%;margin-top:18px"></audio><div class="actions"><a id="ttsDownload" class="btn secondary" style="text-decoration:none">下载音频</a></div></section>
 </div>
@@ -981,7 +995,8 @@ async function runQuickSimilarity(){
 function isTTSModel(m){return /qwen.*tts|(^|[/_-])tts([/_-]|$)/i.test(String(m||''))}
 function refreshTTSModels(){const a=(window.modelAssets||[]).find(x=>String(x.id)===$('ttsAsset').value);$('ttsModel').innerHTML=(a?.models||[]).filter(m=>isTTSModel(m.id)).map(m=>'<option>'+esc(m.id)+'</option>').join('')}
 function openTTSTest(id){switchView('tts');$('ttsAsset').value=String(id);refreshTTSModels();$('ttsResult').style.display='none'}
-async function runTTS(){const asset_id=Number($('ttsAsset').value),model=$('ttsModel').value,input=$('ttsInput').value.trim(),speed=Number($('ttsSpeed').value);if(!asset_id||!model||!input){alert('请选择 TTS 模型并填写文本');return}if(speed<0.25||speed>4){alert('语速范围为 0.25～4');return}const b=$('ttsRun');b.disabled=true;b.textContent='正在生成…';$('ttsError').style.display='none';$('ttsResult').style.display='none';try{const r=await fetch('/api/tts/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id,model,input,voice:$('ttsVoice').value||'vivian',response_format:$('ttsFormat').value,speed,api_key:$('ttsApiKey').value||null})});if(!r.ok){let d={};try{d=await r.json()}catch(e){}throw Error(d.detail||'TTS 请求失败：HTTP '+r.status)}const blob=await r.blob(),url=URL.createObjectURL(blob);$('ttsAudio').src=url;$('ttsDownload').href=url;$('ttsDownload').download='tts-output.'+$('ttsFormat').value;const latency=r.headers.get('X-TTS-Latency-Ms')||'—';$('ttsMetrics').innerHTML=[['接口耗时',latency+' ms'],['音频大小',(blob.size/1024).toFixed(1)+' KB'],['格式',blob.type||$('ttsFormat').value]].map(x=>'<div class="metric"><span class="sub">'+esc(x[0])+'</span><strong>'+esc(x[1])+'</strong></div>').join('');$('ttsResult').style.display='block'}catch(e){$('ttsError').textContent=e.message;$('ttsError').style.display='block'}finally{b.disabled=false;b.textContent='生成语音　→'}}
+function switchTTSMode(){const design=$('ttsMode').value==='design';$('ttsVoiceField').style.display=design?'none':'block';$('ttsDesignField').style.display=design?'block':'none'}
+async function runTTS(){const asset_id=Number($('ttsAsset').value),model=$('ttsModel').value,input=$('ttsInput').value.trim(),speed=Number($('ttsSpeed').value),mode=$('ttsMode').value,instructions=$('ttsInstructions').value.trim();if(!asset_id||!model||!input){alert('请选择 TTS 模型并填写文本');return}if(mode==='design'&&!instructions){alert('请填写音色设计描述');return}if(speed<0.25||speed>4){alert('语速范围为 0.25～4');return}const b=$('ttsRun');b.disabled=true;b.textContent='正在生成…';$('ttsError').style.display='none';$('ttsResult').style.display='none';try{const r=await fetch('/api/tts/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id,model,input,mode,voice:$('ttsVoice').value||'vivian',language:$('ttsLanguage').value,instructions:mode==='design'?instructions:null,response_format:$('ttsFormat').value,speed,api_key:$('ttsApiKey').value||null})});if(!r.ok){let d={};try{d=await r.json()}catch(e){}throw Error(d.detail||'TTS 请求失败：HTTP '+r.status)}const blob=await r.blob(),url=URL.createObjectURL(blob);$('ttsAudio').src=url;$('ttsDownload').href=url;$('ttsDownload').download='tts-output.'+$('ttsFormat').value;const latency=r.headers.get('X-TTS-Latency-Ms')||'—';$('ttsMetrics').innerHTML=[['接口耗时',latency+' ms'],['音频大小',(blob.size/1024).toFixed(1)+' KB'],['格式',blob.type||$('ttsFormat').value]].map(x=>'<div class="metric"><span class="sub">'+esc(x[0])+'</span><strong>'+esc(x[1])+'</strong></div>').join('');$('ttsResult').style.display='block'}catch(e){$('ttsError').textContent=e.message;$('ttsError').style.display='block'}finally{b.disabled=false;b.textContent='生成语音　→'}}
 function switchEmbeddingMode(){const mode=$('embeddingMode').value;$('embeddingSimilarityPanel').style.display=mode==='similarity'?'block':'none';$('embeddingRetrievalPanel').style.display=mode==='retrieval'?'block':'none';$('embeddingPerformancePanel').style.display=mode==='performance'?'block':'none';$('embeddingResult').style.display='none';$('embeddingError').style.display='none'}
 function renderEmbeddingMetrics(items){$('embeddingMetrics').innerHTML=items.map(x=>'<div class="metric"><span class="sub">'+esc(x[0])+'</span><strong>'+esc(x[1])+'</strong></div>').join('')}
 async function runEmbeddingEvaluation(){
