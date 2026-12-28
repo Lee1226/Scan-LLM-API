@@ -834,7 +834,7 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 <body><div class="app">
 <aside class="sidebar"><div class="brand"><div class="logo">⌕</div>Scan LLM API</div>
 <div class="nav-label">工作台</div><div class="nav active" id="navDashboard" onclick="switchView('dashboard')">▦　总览仪表盘</div><div class="nav" onclick="switchView('dashboard')">◎　网络与端口扫描</div>
-<div class="nav-label">数据管理</div><div class="nav" id="navAssets" onclick="switchView('assets')">▣　模型资产库</div><div class="nav" id="navEmbedding" onclick="switchView('embedding')">⌁　Embedding 测试</div><div style="margin:35px 10px 0;color:#a0aaba;font-size:11px">FASTAPI · LOCAL WEB TOOL</div></aside>
+<div class="nav-label">数据管理</div><div class="nav" id="navAssets" onclick="switchView('assets')">▣　模型资产库</div><div class="nav" id="navEmbedding" onclick="switchView('embedding')">⌁　Embedding 测试</div><div class="nav" id="navTTS" onclick="switchView('tts')">♫　TTS 语音评测</div><div style="margin:35px 10px 0;color:#a0aaba;font-size:11px">FASTAPI · LOCAL WEB TOOL</div></aside>
 <main class="main"><header class="top"><div class="crumb" id="pageCrumb">工作台　/　总览仪表盘</div><div class="status">● 服务运行中</div></header>
 <div class="content" id="dashboardView"><div class="heading"><div><h1>模型接口探测总览</h1><div class="sub">扫描内网服务端口，自动发现并识别 OpenAI 兼容模型 API。</div></div></div>
 <section class="cards">
@@ -861,6 +861,15 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
  <section class="panel"><div class="panel-head"><div class="panel-title">已发现的模型接口</div><span class="pill" id="assetListCount">0 条资产</span></div>
   <div class="table-wrap"><table><thead><tr><th>IP 地址</th><th>端口</th><th>接口地址</th><th>模型数量</th><th>首次发现</th><th>操作</th></tr></thead><tbody id="assetRows"><tr><td colspan="6" class="empty">暂无模型资产，扫描发现模型 API 后会自动收录。</td></tr></tbody></table></div>
  </section>
+</div>
+<div class="content" id="ttsView" style="display:none">
+<div class="heading"><div><h1>TTS 语音评测</h1><div class="sub">文本转语音基础测试，支持试听、下载和耗时统计。</div></div></div>
+<section class="panel"><div class="panel-title">模型配置</div><div class="test-config" style="margin-top:14px"><div><label>模型资产</label><select id="ttsAsset" onchange="refreshTTSModels()"></select></div><div><label>TTS 模型</label><select id="ttsModel"></select></div><div><label>API Key（可选）</label><input id="ttsApiKey" type="password"></div></div></section>
+<section class="panel"><div class="panel-title">语音生成</div><div style="margin-top:14px"><label>待合成文本</label><textarea id="ttsInput" style="width:100%;min-height:140px;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit">你好，欢迎使用 Qwen3-TTS 语音合成测试平台。</textarea></div>
+<div class="test-config" style="margin-top:14px"><div><label>音色（服务端决定）</label><input id="ttsVoice" value="alloy"></div><div><label>音频格式</label><select id="ttsFormat"><option>mp3</option><option>wav</option><option>opus</option><option>aac</option><option>flac</option></select></div><div><label>语速</label><input id="ttsSpeed" type="number" min="0.25" max="4" step="0.05" value="1"></div></div>
+<div class="sub" style="margin-top:9px;font-size:11px">调用 /v1/audio/speech。音色和参数是否支持取决于实际部署；协议不兼容时会显示接口错误。</div>
+<div class="actions"><button class="btn" id="ttsRun" onclick="runTTS()">生成语音　→</button></div><div id="ttsError" class="sub" style="display:none;color:#b42318;margin-top:12px"></div></section>
+<section class="panel" id="ttsResult" style="display:none"><div class="panel-title">生成结果</div><div class="metric-row" id="ttsMetrics" style="margin-top:14px"></div><audio id="ttsAudio" controls style="width:100%;margin-top:18px"></audio><div class="actions"><a id="ttsDownload" class="btn secondary" style="text-decoration:none">下载音频</a></div></section>
 </div>
 <div class="content" id="embeddingView" style="display:none">
  <div class="heading"><div><h1>Embedding 模型评测</h1><div class="sub">覆盖语义相似度、Top-K 语义检索和批量性能测试，不再局限于两段文本比较。</div></div><button class="btn secondary" onclick="switchView('assets')">返回模型资产库</button></div>
@@ -968,6 +977,10 @@ async function runQuickSimilarity(){
  }catch(e){$('quickSimilarityError').textContent=e.message;$('quickSimilarityError').style.display='block'}
  finally{button.disabled=false;button.textContent='比较相似度　→'}
 }
+function isTTSModel(m){return /qwen.*tts|(^|[/_-])tts([/_-]|$)/i.test(String(m||''))}
+function refreshTTSModels(){const a=(window.modelAssets||[]).find(x=>String(x.id)===$('ttsAsset').value);$('ttsModel').innerHTML=(a?.models||[]).filter(m=>isTTSModel(m.id)).map(m=>'<option>'+esc(m.id)+'</option>').join('')}
+function openTTSTest(id){switchView('tts');$('ttsAsset').value=String(id);refreshTTSModels();$('ttsResult').style.display='none'}
+async function runTTS(){const asset_id=Number($('ttsAsset').value),model=$('ttsModel').value,input=$('ttsInput').value.trim(),speed=Number($('ttsSpeed').value);if(!asset_id||!model||!input){alert('请选择 TTS 模型并填写文本');return}if(speed<0.25||speed>4){alert('语速范围为 0.25～4');return}const b=$('ttsRun');b.disabled=true;b.textContent='正在生成…';$('ttsError').style.display='none';$('ttsResult').style.display='none';try{const r=await fetch('/api/tts/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id,model,input,voice:$('ttsVoice').value||'alloy',response_format:$('ttsFormat').value,speed,api_key:$('ttsApiKey').value||null})});if(!r.ok){let d={};try{d=await r.json()}catch(e){}throw Error(d.detail||'TTS 请求失败：HTTP '+r.status)}const blob=await r.blob(),url=URL.createObjectURL(blob);$('ttsAudio').src=url;$('ttsDownload').href=url;$('ttsDownload').download='tts-output.'+$('ttsFormat').value;const latency=r.headers.get('X-TTS-Latency-Ms')||'—';$('ttsMetrics').innerHTML=[['接口耗时',latency+' ms'],['音频大小',(blob.size/1024).toFixed(1)+' KB'],['格式',blob.type||$('ttsFormat').value]].map(x=>'<div class="metric"><span class="sub">'+esc(x[0])+'</span><strong>'+esc(x[1])+'</strong></div>').join('');$('ttsResult').style.display='block'}catch(e){$('ttsError').textContent=e.message;$('ttsError').style.display='block'}finally{b.disabled=false;b.textContent='生成语音　→'}}
 function switchEmbeddingMode(){const mode=$('embeddingMode').value;$('embeddingSimilarityPanel').style.display=mode==='similarity'?'block':'none';$('embeddingRetrievalPanel').style.display=mode==='retrieval'?'block':'none';$('embeddingPerformancePanel').style.display=mode==='performance'?'block':'none';$('embeddingResult').style.display='none';$('embeddingError').style.display='none'}
 function renderEmbeddingMetrics(items){$('embeddingMetrics').innerHTML=items.map(x=>'<div class="metric"><span class="sub">'+esc(x[0])+'</span><strong>'+esc(x[1])+'</strong></div>').join('')}
 async function runEmbeddingEvaluation(){
@@ -1005,9 +1018,9 @@ function openAssetChat(id){
  $('chatMask').style.display='flex';$('chatInput').focus();
 }
 function switchView(view){
- const assets=view==='assets',embedding=view==='embedding';$('dashboardView').style.display=assets||embedding?'none':'block';$('assetsView').style.display=assets?'block':'none';$('embeddingView').style.display=embedding?'block':'none';
- $('navDashboard').classList.toggle('active',!assets&&!embedding);$('navAssets').classList.toggle('active',assets);$('navEmbedding').classList.toggle('active',embedding);
- $('pageCrumb').textContent=assets?'数据管理　/　模型资产库':embedding?'模型测试　/　Embedding 测试':'工作台　/　总览仪表盘';if(assets||embedding)loadAssets();
+ const assets=view==='assets',embedding=view==='embedding',tts=view==='tts';$('dashboardView').style.display=assets||embedding||tts?'none':'block';$('assetsView').style.display=assets?'block':'none';$('embeddingView').style.display=embedding?'block':'none';$('ttsView').style.display=tts?'block':'none';
+ $('navDashboard').classList.toggle('active',!assets&&!embedding&&!tts);$('navAssets').classList.toggle('active',assets);$('navEmbedding').classList.toggle('active',embedding);$('navTTS').classList.toggle('active',tts);
+ $('pageCrumb').textContent=assets?'数据管理　/　模型资产库':embedding?'模型测试　/　Embedding 测试':tts?'模型测试　/　TTS 语音评测':'工作台　/　总览仪表盘';if(assets||embedding||tts)loadAssets();
 }
 async function loadAssets(){
  try{
@@ -1015,8 +1028,8 @@ async function loadAssets(){
   window.modelAssets=assets;$('assetCount').textContent=assets.length;$('assetListCount').textContent=assets.length+' 条资产';
   $('assetModelCount').textContent=assets.reduce((n,a)=>n+a.models.length,0);
   if(!assets.length){$('assetRows').innerHTML='<tr><td colspan="6" class="empty">暂无模型资产，扫描发现模型 API 后会自动收录。</td></tr>';return}
-  $('assetRows').innerHTML=assets.map(a=>'<tr><td><b>'+esc(a.host)+'</b></td><td>'+a.port+'</td><td>'+esc(a.base_url+a.endpoint)+'</td><td>'+a.models.length+'</td><td>'+esc(new Date(a.first_seen).toLocaleString())+'</td><td>'+(a.models.some(m=>isEmbeddingModel(m.id))?'<button class="btn" onclick="openEmbeddingTest('+a.id+')">Embedding 测试</button>':'')+(a.models.some(m=>!isEmbeddingModel(m.id)&&!isRerankerModel(m.id))?'<button class="btn secondary" onclick="openAssetChat('+a.id+')">在线对话</button>':'')+(a.models.some(m=>isRerankerModel(m.id))?'<span class="pill">Reranker · 暂未支持</span>':'')+' <button class="btn secondary" onclick="deleteAsset('+a.id+')">删除</button><div class="detail">'+a.models.map(m=>'<span class="model">'+esc(m.id)+'</span>').join('')+'</div></td></tr>').join('');
-  const embeddingAssets=assets.filter(a=>a.models.some(m=>isEmbeddingModel(m.id)));$('embeddingAsset').innerHTML=embeddingAssets.map(a=>'<option value="'+a.id+'">'+esc(a.host+':'+a.port+' · '+a.base_url)+'</option>').join('');refreshEmbeddingModels();
+  $('assetRows').innerHTML=assets.map(a=>'<tr><td><b>'+esc(a.host)+'</b></td><td>'+a.port+'</td><td>'+esc(a.base_url+a.endpoint)+'</td><td>'+a.models.length+'</td><td>'+esc(new Date(a.first_seen).toLocaleString())+'</td><td>'+(a.models.some(m=>isEmbeddingModel(m.id))?'<button class="btn" onclick="openEmbeddingTest('+a.id+')">Embedding 测试</button>':'')+(a.models.some(m=>isTTSModel(m.id))?'<button class="btn" onclick="openTTSTest('+a.id+')">TTS 语音评测</button>':'')+(a.models.some(m=>!isEmbeddingModel(m.id)&&!isTTSModel(m.id)&&!isRerankerModel(m.id))?'<button class="btn secondary" onclick="openAssetChat('+a.id+')">在线对话</button>':'')+(a.models.some(m=>isRerankerModel(m.id))?'<span class="pill">Reranker · 暂未支持</span>':'')+' <button class="btn secondary" onclick="deleteAsset('+a.id+')">删除</button><div class="detail">'+a.models.map(m=>'<span class="model">'+esc(m.id)+'</span>').join('')+'</div></td></tr>').join('');
+  const embeddingAssets=assets.filter(a=>a.models.some(m=>isEmbeddingModel(m.id)));$('embeddingAsset').innerHTML=embeddingAssets.map(a=>'<option value="'+a.id+'">'+esc(a.host+':'+a.port+' · '+a.base_url)+'</option>').join('');refreshEmbeddingModels();const ttsAssets=assets.filter(a=>a.models.some(m=>isTTSModel(m.id)));$('ttsAsset').innerHTML=ttsAssets.map(a=>'<option value="'+a.id+'">'+esc(a.host+':'+a.port+' · '+a.base_url)+'</option>').join('');refreshTTSModels();
  }catch(e){alert(e.message)}
 }
 async function deleteAsset(id){
