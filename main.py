@@ -845,7 +845,7 @@ async def create_tts_voice_profile(
     _tts_asset_and_model(asset_id, model)
     if not name.strip() or not ref_text.strip():
         raise HTTPException(400, "请填写音色名称和参考音频对应的文本")
-    content = await audio.read()
+    content = await audio.read(15 * 1024 * 1024 + 1)
     if not content or len(content) > 15 * 1024 * 1024:
         raise HTTPException(400, "参考音频不能为空，且不能超过 15 MB")
     mime = audio.content_type or mimetypes.guess_type(audio.filename or "")[0] or "application/octet-stream"
