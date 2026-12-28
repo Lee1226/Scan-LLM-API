@@ -32,7 +32,7 @@ MAX_PORT_PROBES = 1000000
 
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant", "system"]
-    content: str = Field(min_length=1, max_length=20000)
+    content: str | list[dict[str, Any]] = Field(min_length=1)
 
 
 class ChatRequest(BaseModel):
@@ -470,6 +470,44 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
     available_models = {str(item.get("id", "")) for item in asset["models"] if item.get("id")}
     if request.model not in available_models:
         raise HTTPException(400, "所选模型不属于该资产记录的模型列表")
+
+    image_count = 0
+    image_bytes_total = 0
+    for message in request.messages:
+        if isinstance(message.content, str):
+            if len(message.content) > 20000:
+                raise HTTPException(400, "单条消息文本不能超过 20000 个字符")
+            continue
+        text_length = 0
+        for part in message.content:
+            if not isinstance(part, dict):
+                raise HTTPException(400, "多模态消息格式无效")
+            if part.get("type") == "text":
+                text_part = part.get("text", "")
+                if not isinstance(text_part, str):
+                    raise HTTPException(400, "多模态文本内容格式无效")
+                text_length += len(text_part)
+                if text_length > 20000:
+                    raise HTTPException(400, "单条消息文本不能超过 20000 个字符")
+            if part.get("type") == "image_url":
+                image_ref = part.get("image_url")
+                if not isinstance(image_ref, dict):
+                    raise HTTPException(400, "图片内容格式无效")
+                image_url = image_ref.get("url", "")
+                if not isinstance(image_url, str) or not image_url.startswith("data:image/"):
+                    raise HTTPException(400, "图片必须以内嵌的 data:image URL 形式提交")
+                if not image_url.startswith(("data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,", "data:image/gif;base64,")):
+                    raise HTTPException(400, "图片格式仅支持 JPEG、PNG、WebP、GIF")
+                image_count += 1
+                image_bytes_total += len(image_url)
+                if len(image_url) > 7 * 1024 * 1024:
+                    raise HTTPException(413, "单张图片过大，请压缩后重试（建议不超过 5 MB）")
+            elif part.get("type") != "text":
+                raise HTTPException(400, "暂不支持该多模态内容类型")
+    if image_count > 12:
+        raise HTTPException(400, "单次对话上下文最多携带 12 张图片")
+    if image_bytes_total > 24 * 1024 * 1024:
+        raise HTTPException(413, "图片总量过大，请减少图片数量或压缩图片")
 
     base_url = str(asset.get("base_url", "")).rstrip("/")
     if not base_url.startswith(("http://", "https://")):
@@ -982,7 +1020,7 @@ label{display:block;color:#647287;font-size:12px;margin-bottom:7px}input{width:1
 .actions{display:flex;justify-content:flex-end;margin-top:16px}.progress-wrap{height:7px;background:#edf1f6;border-radius:8px;overflow:hidden;margin-top:10px}.progress{height:100%;background:#3478f6;width:0%;transition:width .25s}
 .table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}th{text-align:left;color:#8995a5;font-size:11px;font-weight:600;background:#fafbfd}td,th{padding:13px 12px;border-bottom:1px solid #edf1f5}td{font-size:12px}.pill{padding:4px 8px;border-radius:20px;font-size:11px;background:#edf2f8;color:#66758a}.pill.green{background:#e9f8f0;color:#13945e}.pill.blue{background:#edf3ff;color:#2863db}.empty{text-align:center;color:#9aa5b3;padding:38px}
 .detail{background:#f8faff;border:1px solid #e6edf8;border-radius:8px;padding:12px;margin-top:8px;white-space:normal;min-width:250px}.model{display:inline-block;background:#eaf1ff;color:#285dca;padding:3px 8px;border-radius:5px;margin:3px;font-size:11px}
-.chat-mask{display:none;position:fixed;inset:0;background:#17243a66;z-index:50;align-items:center;justify-content:center;padding:20px}.chat-dialog{width:min(820px,100%);height:min(760px,92vh);background:#fff;border-radius:14px;box-shadow:0 24px 80px #10213a40;display:flex;flex-direction:column;overflow:hidden}.chat-head{padding:17px 21px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}.chat-head h2{font-size:17px;margin:0}.chat-meta{font-size:12px;color:var(--muted);margin-top:3px}.chat-close{border:0;background:#f1f4f8;border-radius:7px;padding:7px 11px;cursor:pointer}.chat-config{padding:13px 20px;border-bottom:1px solid var(--line);display:grid;grid-template-columns:1fr 1fr;gap:12px}.chat-config label{margin-bottom:5px}.chat-config select,.chat-config input{width:100%;border:1px solid #dce4ee;border-radius:7px;padding:9px;background:#fff}.chat-messages{flex:1;overflow:auto;padding:20px;background:#f7f9fc;display:flex;flex-direction:column;gap:14px}.chat-msg{max-width:85%;padding:11px 14px;border-radius:11px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}.chat-msg.user{align-self:flex-end;background:#e8f0ff;color:#1d4fb5}.chat-msg.assistant{align-self:flex-start;background:#fff;border:1px solid #e7edf4}.chat-msg.error{align-self:flex-start;background:#fff1f0;color:#b42318;border:1px solid #ffd7d2}.chat-compose{padding:14px 18px;border-top:1px solid var(--line);display:flex;gap:10px;align-items:flex-end}.chat-compose textarea{flex:1;resize:vertical;min-height:66px;max-height:160px;border:1px solid #dce4ee;border-radius:8px;padding:10px;font:inherit;outline:none}.chat-compose textarea:focus{border-color:#6d9af6}.chat-hint{font-size:11px;color:#98a3b2;padding:0 20px 10px}.test-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.test-grid textarea{width:100%;min-height:115px;resize:vertical;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit;color:var(--ink)}.test-config{display:grid;grid-template-columns:1fr 1fr 1fr;gap:13px}.test-config select,.test-config input{width:100%;border:1px solid #dce4ee;border-radius:7px;padding:10px;background:#fff}.metric-row{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.metric{background:#f6f8fb;border:1px solid var(--line);border-radius:9px;padding:14px}.metric strong{display:block;font-size:22px;margin-top:5px}.vector-preview{font:12px/1.7 Consolas,monospace;overflow-wrap:anywhere;background:#f7f9fc;border:1px solid var(--line);border-radius:8px;padding:12px;max-height:150px;overflow:auto}.test-result{margin-top:16px}@media(max-width:650px){.chat-mask{padding:0}.chat-dialog{height:100vh;border-radius:0}.chat-config{grid-template-columns:1fr}.chat-msg{max-width:94%}}
+.chat-mask{display:none;position:fixed;inset:0;background:#17243a66;z-index:50;align-items:center;justify-content:center;padding:20px}.chat-dialog{width:min(820px,100%);height:min(760px,92vh);background:#fff;border-radius:14px;box-shadow:0 24px 80px #10213a40;display:flex;flex-direction:column;overflow:hidden}.chat-head{padding:17px 21px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}.chat-head h2{font-size:17px;margin:0}.chat-meta{font-size:12px;color:var(--muted);margin-top:3px}.chat-close{border:0;background:#f1f4f8;border-radius:7px;padding:7px 11px;cursor:pointer}.chat-config{padding:13px 20px;border-bottom:1px solid var(--line);display:grid;grid-template-columns:1fr 1fr;gap:12px}.chat-config label{margin-bottom:5px}.chat-config select,.chat-config input{width:100%;border:1px solid #dce4ee;border-radius:7px;padding:9px;background:#fff}.chat-messages{flex:1;overflow:auto;padding:20px;background:#f7f9fc;display:flex;flex-direction:column;gap:14px}.chat-msg{max-width:85%;padding:11px 14px;border-radius:11px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}.chat-msg.user{align-self:flex-end;background:#e8f0ff;color:#1d4fb5}.chat-msg.assistant{align-self:flex-start;background:#fff;border:1px solid #e7edf4}.chat-msg.error{align-self:flex-start;background:#fff1f0;color:#b42318;border:1px solid #ffd7d2}.chat-compose{padding:14px 18px;border-top:1px solid var(--line);display:flex;gap:10px;align-items:flex-end}.chat-compose textarea{flex:1;resize:vertical;min-height:66px;max-height:160px;border:1px solid #dce4ee;border-radius:8px;padding:10px;font:inherit;outline:none}.chat-compose textarea:focus{border-color:#6d9af6}.chat-hint{font-size:11px;color:#98a3b2;padding:0 20px 10px}.chat-profile{padding:9px 20px;border-bottom:1px solid var(--line);background:#fbfcfe;font-size:11px;color:#66758a}.chat-profile .pill{margin-right:5px}.chat-attachments{display:flex;gap:8px;flex-wrap:wrap;padding:8px 18px 0}.chat-attachment{position:relative;width:76px;height:76px;border:1px solid #dce4ee;border-radius:8px;overflow:hidden;background:#f5f7fa}.chat-attachment img{width:100%;height:100%;object-fit:cover}.chat-attachment span{position:absolute;left:0;right:0;bottom:0;background:#17243acc;color:white;font-size:9px;padding:3px;text-align:center;white-space:nowrap;overflow:hidden}.chat-attachment button{position:absolute;right:2px;top:2px;border:0;border-radius:50%;background:#fff;color:#333;width:20px;height:20px;cursor:pointer}.chat-tools{display:flex;gap:6px;align-items:center}.chat-tools button{white-space:nowrap}.chat-msg img{max-width:220px;max-height:180px;object-fit:contain;border-radius:7px;margin:6px 6px 0 0}.chat-msg .frame-label{font-size:10px;color:#748196;margin-right:8px}.test-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.test-grid textarea{width:100%;min-height:115px;resize:vertical;border:1px solid #dce4ee;border-radius:8px;padding:11px;font:inherit;color:var(--ink)}.test-config{display:grid;grid-template-columns:1fr 1fr 1fr;gap:13px}.test-config select,.test-config input{width:100%;border:1px solid #dce4ee;border-radius:7px;padding:10px;background:#fff}.metric-row{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.metric{background:#f6f8fb;border:1px solid var(--line);border-radius:9px;padding:14px}.metric strong{display:block;font-size:22px;margin-top:5px}.vector-preview{font:12px/1.7 Consolas,monospace;overflow-wrap:anywhere;background:#f7f9fc;border:1px solid var(--line);border-radius:8px;padding:12px;max-height:150px;overflow:auto}.test-result{margin-top:16px}@media(max-width:650px){.chat-mask{padding:0}.chat-dialog{height:100vh;border-radius:0}.chat-config{grid-template-columns:1fr}.chat-msg{max-width:94%}}
 @media(max-width:1000px){.sidebar{width:190px}.cards{grid-template-columns:repeat(2,1fr)}.form-grid{grid-template-columns:1fr 1fr}}@media(max-width:650px){.sidebar{display:none}.content{padding:20px 14px}.top{padding:0 16px}.cards{gap:9px}.stat{padding:14px}.form-grid{grid-template-columns:1fr}}
 </style></head>
 <body><div class="app">
@@ -1052,7 +1090,7 @@ AI 正在影响我们的日常生活。
  <section class="panel" id="embeddingResult" style="display:none"><div class="panel-head"><div class="panel-title">评测结果</div><span class="pill green">请求成功</span></div><div id="embeddingMetrics" class="metric-row"></div><div id="embeddingDetails" class="test-result"></div></section>
 </div>
 </main></div>
-<div class="chat-mask" id="chatMask" onclick="if(event.target===this)closeChat()"><section class="chat-dialog" role="dialog" aria-modal="true" aria-label="模型在线对话"><header class="chat-head"><div><h2>模型在线对话</h2><div class="chat-meta" id="chatMeta">选择模型并开始提问</div></div><button class="chat-close" onclick="closeChat()">关闭</button></header><div class="chat-config"><div><label>模型</label><select id="chatModel"></select></div><div><label>API Key（可选，仅本次会话使用）</label><input id="chatApiKey" type="password" autocomplete="off" placeholder="无需鉴权可留空"></div></div><div class="chat-messages" id="chatMessages"><div class="sub" style="text-align:center;margin:auto">向模型发送第一条消息，开始对话。</div></div><div class="chat-hint">支持多轮上下文 · 流式输出 · Ctrl + Enter 发送</div><footer class="chat-compose"><textarea id="chatInput" placeholder="输入消息……"></textarea><button class="btn" id="chatSend" onclick="sendChat()">发送</button></footer></section></div>
+<div class="chat-mask" id="chatMask" onclick="if(event.target===this)closeChat()"><section class="chat-dialog" role="dialog" aria-modal="true" aria-label="模型在线对话"><header class="chat-head"><div><h2>模型在线对话</h2><div class="chat-meta" id="chatMeta">选择模型并开始提问</div></div><button class="chat-close" onclick="closeChat()">关闭</button></header><div class="chat-config"><div><label>模型</label><select id="chatModel" onchange="updateChatProfile()"></select></div><div><label>API Key（可选，仅本次会话使用）</label><input id="chatApiKey" type="password" autocomplete="off" placeholder="无需鉴权可留空"></div></div><div class="chat-profile" id="chatProfile">模型能力画像：请选择模型</div><div class="chat-messages" id="chatMessages"><div class="sub" style="text-align:center;margin:auto">向模型发送第一条消息，开始对话。</div></div><div class="chat-attachments" id="chatAttachments" style="display:none"></div><div class="chat-hint">支持文本与图片输入；视频自动抽取关键帧（最多 6 帧）。多轮上下文 · 流式输出 · Ctrl + Enter 发送</div><footer class="chat-compose"><div class="chat-tools"><button class="btn secondary" type="button" onclick="$('chatFileInput').click()">＋附件</button><input id="chatFileInput" type="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm" multiple hidden onchange="handleChatFiles(this.files)"></div><textarea id="chatInput" placeholder="输入消息，或添加图片/视频后提问……"></textarea><button class="btn" id="chatSend" onclick="sendChat()">发送</button></footer></section></div>
 <script>
 let activeTask=null,pollTimer=null;
 const $=id=>document.getElementById(id);
@@ -1099,12 +1137,25 @@ function renderResults(rows){
  $('statModels').textContent=rows.reduce((n,x)=>n+(x.api?.model_count||0),0);
  if(!rows.length){$('results').innerHTML='<tr><td colspan="7" class="empty">扫描完成，未发现开放端口</td></tr>';return}
  $('results').innerHTML=rows.map((x,i)=>{const a=x.api||{},ok=a.detected;
- const models=(a.models||[]).map(m=>'<span class="model">'+esc(m.id)+'</span>').join('')||'—';
+ const models=(a.models||[]).map(m=>{const p=modelProfile(m.id);return '<span class="model" title="'+esc(p.summary)+'">'+esc(m.id)+' · '+esc(p.kind)+(p.tags.includes('图片能力待验证')?' / 视觉待验证':p.tags.includes('疑似视觉模型')?' / 疑似视觉':'')+'</span>'}).join('')||'—';
  return '<tr><td><b>'+esc(x.host)+'</b></td><td>'+x.port+'</td><td>'+esc(x.service)+'</td><td><span class="pill '+(ok?'green':'')+'">'+(ok?'已识别':'未识别')+'</span></td><td>'+(a.model_count||0)+'</td><td>'+(a.latency_ms??'—')+(a.latency_ms?' ms':'')+'</td><td><button class="btn secondary" onclick="toggleDetail('+i+')">详情</button> '+(a.skipped_existing?'<span class="pill">已跳过重复</span>':'')+'<div id="detail'+i+'" style="display:none"><div class="detail"><b>接口地址：</b>'+esc(a.base_url||'—')+'<br><b>接口路径：</b>'+esc(a.endpoint||'—')+'<br><b>模型：</b>'+models+'<br><b>说明：</b>'+esc(a.error||'接口响应正常')+'</div></div></td></tr>'}).join('');
  window.currentRows=rows;
 }
 function toggleDetail(i){const el=$('detail'+i);el.style.display=el.style.display==='none'?'block':'none'}
-let chatTarget=null,chatMessages=[],chatAbortController=null,chatGenerating=false;
+let chatTarget=null,chatMessages=[],chatAbortController=null,chatGenerating=false,chatSelectedParts=[];
+function modelProfile(model){
+ const name=String(model||'');
+ if(isEmbeddingModel(name))return {kind:'Embedding',tags:['文本向量化','语义检索'],summary:'向量模型，不提供普通聊天入口。'};
+ if(isRerankerModel(name))return {kind:'Reranker',tags:['相关性排序'],summary:'重排序模型，需使用专用评分接口。'};
+ if(isTTSModel(name))return {kind:'TTS',tags:['文本转语音'],summary:'语音生成模型，使用 TTS 专用工作台。'};
+ const tags=['文本生成'];
+ if(/vision|[-_/]vl(?:[-_/]|$)|multimodal|omni|llava|internvl|minicpm[-_]?v|qwen[-_]?vl/i.test(name))tags.push('疑似视觉模型');
+ else tags.push('图片能力待验证');
+ if(/audio|speech|whisper|asr|qwen[-_]?audio/i.test(name))tags.push('疑似音频模型');
+ if(/video|videollm/i.test(name))tags.push('疑似视频模型');
+ return {kind:'通用生成模型',tags,summary:'支持文本对话；图片输入可尝试，是否真正具备视觉理解能力需通过实际请求验证。视频以关键帧抽取方式体验。'};
+}
+function updateChatProfile(){const p=modelProfile($('chatModel').value);$('chatProfile').innerHTML='<b>模型能力画像 · '+esc(p.kind)+'</b>　'+p.tags.map(t=>'<span class="pill blue">'+esc(t)+'</span>').join('')+'<div style="margin-top:5px">'+esc(p.summary)+'</div>'}
 function isEmbeddingModel(model){return /embedding|embed(?:ding)?(?:[-_.]|$)|(^|[/_-])bge([/_-]|$)|(^|[/_-])gte([/_-]|$)|(^|[/_-])e5([/_-]|$)|jina[-_/].*embed|nomic[-_/].*embed|voyage.*embed/i.test(String(model||''))}
 function isRerankerModel(model){return /rerank|re-rank/i.test(String(model||''))}
 function openEmbeddingTest(assetId){const asset=(window.modelAssets||[]).find(x=>x.id===assetId);if(!asset)return;switchView('embedding');$('embeddingAsset').value=String(assetId);refreshEmbeddingModels();$('embeddingApiKey').value='';$('embeddingResult').style.display='none';$('embeddingError').style.display='none'}
@@ -1176,11 +1227,36 @@ async function runEmbeddingEvaluation(){
 function openAssetChat(id){
  const asset=(window.modelAssets||[]).find(x=>x.id===id);if(!asset)return;
  chatTarget={asset_id:asset.id};
- $('chatModel').innerHTML=asset.models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.id)+'</option>').join('');
+ const models=asset.models.filter(m=>!isEmbeddingModel(m.id)&&!isTTSModel(m.id)&&!isRerankerModel(m.id));
+ $('chatModel').innerHTML=models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.id)+'</option>').join('');
  $('chatMeta').textContent=asset.host+':'+asset.port+' · '+asset.base_url;
- $('chatApiKey').value='';chatMessages=[];$('chatMessages').innerHTML='<div class="sub" style="text-align:center;margin:auto">向模型发送第一条消息，开始对话。</div>';
- $('chatMask').style.display='flex';$('chatInput').focus();
+ $('chatApiKey').value='';chatMessages=[];chatSelectedParts=[];renderChatAttachments();$('chatMessages').innerHTML='<div class="sub" style="text-align:center;margin:auto">向模型发送第一条消息，开始对话。</div>';
+ updateChatProfile();$('chatMask').style.display='flex';$('chatInput').focus();
 }
+function renderChatAttachments(){const box=$('chatAttachments');if(!chatSelectedParts.length){box.style.display='none';box.innerHTML='';return}box.style.display='flex';box.innerHTML=chatSelectedParts.map((p,i)=>'<div class="chat-attachment"><img src="'+p.url+'" alt="'+esc(p.label)+'"><span>'+esc(p.label)+'</span><button type="button" onclick="removeChatAttachment('+i+')">×</button></div>').join('')}
+function removeChatAttachment(i){chatSelectedParts.splice(i,1);renderChatAttachments()}
+function readChatFile(file){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result));reader.onerror=()=>reject(new Error('读取文件失败：'+file.name));reader.readAsDataURL(file)})}
+function extractVideoFrames(file){return new Promise((resolve,reject)=>{
+ if(file.size>100*1024*1024){reject(new Error('视频文件不能超过 100 MB'));return}
+ const url=URL.createObjectURL(file),video=document.createElement('video');video.preload='metadata';video.muted=true;video.playsInline=true;
+ const cleanup=()=>{URL.revokeObjectURL(url);video.removeAttribute('src');video.load()};
+ video.onerror=()=>{cleanup();reject(new Error('无法读取视频，请使用 MP4 或 WebM 格式'))};
+ video.onloadedmetadata=async()=>{try{
+  if(!Number.isFinite(video.duration)||video.duration<=0)throw new Error('无法识别视频时长');
+  const d=video.duration,n=Math.min(6,Math.max(1,Math.ceil(d/10))),times=n===1?[Math.min(.1,d/2)]:Array.from({length:n},(_,i)=>d*i/(n-1)),frames=[];
+  for(const t0 of times){const t=Math.min(Math.max(.05,t0),Math.max(.05,d-.05));await new Promise((res,rej)=>{const timer=setTimeout(()=>rej(new Error('视频关键帧提取超时')),10000);video.onseeked=()=>{clearTimeout(timer);res()};video.currentTime=t});
+   const c=document.createElement('canvas'),scale=Math.min(1,1280/video.videoWidth,1280/video.videoHeight);c.width=Math.max(1,Math.round(video.videoWidth*scale));c.height=Math.max(1,Math.round(video.videoHeight*scale));c.getContext('2d').drawImage(video,0,0,c.width,c.height);frames.push({url:c.toDataURL('image/jpeg',.78),label:'视频 '+t.toFixed(1)+'s',kind:'video'});
+  }cleanup();resolve(frames);
+ }catch(e){cleanup();reject(e)}};
+ video.src=url;
+})}
+async function handleChatFiles(list){const files=Array.from(list||[]);$('chatFileInput').value='';if(!files.length)return;try{
+ for(const f of files){if(f.type.startsWith('image/')){if(!['image/jpeg','image/png','image/webp','image/gif'].includes(f.type))throw new Error('图片仅支持 JPEG、PNG、WebP、GIF');if(f.size>4*1024*1024)throw new Error('单张图片不能超过 4 MB');if(chatSelectedParts.filter(x=>x.kind==='image').length>=4)throw new Error('每条消息最多添加 4 张图片');chatSelectedParts.push({url:await readChatFile(f),label:f.name,kind:'image'})}
+ else if(f.type.startsWith('video/')){if(chatSelectedParts.length)throw new Error('视频关键帧请单独作为一条消息添加');chatSelectedParts.push(...await extractVideoFrames(f))}
+ else throw new Error('暂不支持该文件类型：'+f.name)}
+ if(chatSelectedParts.length>6)throw new Error('单条消息最多携带 6 张图片或视频关键帧');renderChatAttachments();
+ }catch(e){alert(e.message)}}
+
 function switchView(view){
  const assets=view==='assets',embedding=view==='embedding',tts=view==='tts';$('dashboardView').style.display=assets||embedding||tts?'none':'block';$('assetsView').style.display=assets?'block':'none';$('embeddingView').style.display=embedding?'block':'none';$('ttsView').style.display=tts?'block':'none';
  $('navDashboard').classList.toggle('active',!assets&&!embedding&&!tts);$('navAssets').classList.toggle('active',assets);$('navEmbedding').classList.toggle('active',embedding);$('navTTS').classList.toggle('active',tts);
@@ -1202,13 +1278,15 @@ async function deleteAsset(id){
 }
 function closeChat(){if(chatAbortController)chatAbortController.abort();$('chatMask').style.display='none'}
 function addChatBubble(role,content){const box=document.createElement('div');box.className='chat-msg '+role;box.textContent=content;$('chatMessages').appendChild(box);$('chatMessages').scrollTop=$('chatMessages').scrollHeight;return box}
+function addChatUserBubble(content,attachments){const box=addChatBubble('user',content||'请分析这些图片或视频关键帧。');(attachments||[]).forEach(p=>{const img=document.createElement('img');img.src=p.url;img.alt=p.label;box.appendChild(img);const label=document.createElement('span');label.className='frame-label';label.textContent=p.label;box.appendChild(label)});$('chatMessages').scrollTop=$('chatMessages').scrollHeight;return box}
 function parseChatFrame(frame,assistantBubble){const line=frame.split(/\r?\n/).find(x=>x.startsWith('data:'));if(!line)return;try{const event=JSON.parse(line.slice(5).trim());if(event.type==='delta'){assistantBubble.textContent+=event.content;$('chatMessages').scrollTop=$('chatMessages').scrollHeight}else if(event.type==='error'){assistantBubble.className='chat-msg error';assistantBubble.textContent=event.message;throw new Error(event.message)}}catch(e){if(e instanceof SyntaxError)return;throw e}}
 function stopChat(){if(chatAbortController)chatAbortController.abort()}
 async function sendChat(){
- const input=$('chatInput'),content=input.value.trim();if(!content||!chatTarget||chatGenerating)return;
+ const input=$('chatInput'),textContent=input.value.trim();if((!textContent&&!chatSelectedParts.length)||!chatTarget||chatGenerating)return;
  const send=$('chatSend');chatGenerating=true;send.disabled=false;send.textContent='停止';send.onclick=stopChat;input.disabled=true;chatAbortController=new AbortController();
  if(!$('chatMessages').querySelector('.chat-msg'))$('chatMessages').innerHTML='';
- chatMessages.push({role:'user',content});addChatBubble('user',content);input.value='';
+ const attachments=chatSelectedParts.slice(),parts=[];if(textContent)parts.push({type:'text',text:textContent});else if(attachments.length)parts.push({type:'text',text:'请描述并分析这些图片或视频关键帧。'});attachments.forEach(p=>{if(p.kind==='video')parts.push({type:'text',text:'视频关键帧时间：'+p.label});parts.push({type:'image_url',image_url:{url:p.url}})});
+ const messageContent=attachments.length?parts:textContent;chatMessages.push({role:'user',content:messageContent});addChatUserBubble(textContent,attachments);input.value='';chatSelectedParts=[];renderChatAttachments();
  const assistantBubble=addChatBubble('assistant','');chatMessages.push({role:'assistant',content:''});
  try{
   const response=await fetch('/api/chat/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...chatTarget,model:$('chatModel').value,api_key:$('chatApiKey').value||null,messages:chatMessages.slice(0,-1)}),signal:chatAbortController.signal});
