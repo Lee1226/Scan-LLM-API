@@ -474,14 +474,20 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
     image_count = 0
     image_bytes_total = 0
     for message in request.messages:
-        if not isinstance(message.content, list):
+        if isinstance(message.content, str):
+            if len(message.content) > 20000:
+                raise HTTPException(400, "单条消息文本不能超过 20000 个字符")
             continue
+        text_length = 0
         for part in message.content:
             if not isinstance(part, dict):
                 raise HTTPException(400, "多模态消息格式无效")
             if part.get("type") == "text":
                 text_part = part.get("text", "")
-                if not isinstance(text_part, str) or len(text_part) > 20000:
+                if not isinstance(text_part, str):
+                    raise HTTPException(400, "多模态文本内容格式无效")
+                text_length += len(text_part)
+                if text_length > 20000:
                     raise HTTPException(400, "单条消息文本不能超过 20000 个字符")
             if part.get("type") == "image_url":
                 image_ref = part.get("image_url")
