@@ -809,7 +809,10 @@ def _tts_asset_and_model(asset_id: int, model: str) -> tuple[dict[str, Any], str
     available_models = {str(item.get("id", "")) for item in asset["models"] if item.get("id")}
     if model not in available_models:
         raise HTTPException(400, "所选模型不属于该资产记录的模型列表")
-    return asset, str(asset.get("base_url", "")).rstrip("/")
+    base_url = str(asset.get("base_url", "")).rstrip("/")
+    if not base_url.startswith(("http://", "https://")):
+        raise HTTPException(400, "扫描结果中的 TTS 接口地址无效")
+    return asset, base_url
 
 
 def _tts_headers(api_key: str | None) -> dict[str, str]:
@@ -872,8 +875,10 @@ async def create_tts_voice_profile(
 
 @app.get("/api/tts/voices")
 async def list_tts_voice_profiles(asset_id: int, model: str | None = None) -> list[dict[str, Any]]:
-    _tts_asset_and_model(asset_id, model) if model else (get_model_asset(asset_id) or
-        (_ for _ in ()).throw(HTTPException(404, "模型资产不存在或已被删除")))
+    if model:
+        _tts_asset_and_model(asset_id, model)
+    elif not get_model_asset(asset_id):
+        raise HTTPException(404, "模型资产不存在或已被删除")
     with database() as conn:
         if model:
             rows = conn.execute("SELECT id,asset_id,model,name,ref_text,mime_type,created_at FROM tts_voice_profiles WHERE asset_id=? AND model=? ORDER BY id DESC",
