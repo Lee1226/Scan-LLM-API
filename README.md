@@ -13,7 +13,7 @@
 - 模型资产库：扫描发现的模型 API 自动保存到本地 SQLite，独立页面集中查看、删除和在线对话，服务重启后资产仍然保留。
 - 重复扫描跳过：扫描开始时读取已有模型资产；再次遇到相同 IP 和端口时跳过 TCP 探测及模型接口识别，直接复用已保存的接口和模型信息，不重复入库。
 - 在线模型对话：从模型资产库选择模型发起文本问答，支持多轮上下文、SSE 流式输出和模型切换。
-- TTS 模型语音评测：支持 9 种预设音色、音色设计、参考音频克隆、音色参考档案管理和 SSE 流式语音播放；参考音频保存在本地 `data/tts_voices`，元数据保存在 SQLite。高级能力依赖上游服务支持相应协议（当前按 SGLang-Omni Qwen3-TTS 约定发送 `task_type`、`instructions`、`references`、`stream_format` 等字段），不兼容时会返回明确错误。
+- TTS 模型语音评测：面向当前 Qwen3-TTS CustomVoice 服务，支持 9 种预设音色、文本转语音、音频试听与下载、生成耗时统计、预设音色收藏管理，以及可选的 SSE 流式语音播放。不会向 CustomVoice 服务发送 VoiceDesign 或参考音频克隆参数。
 - Embedding 模型评测：在独立工作台调用 `/v1/embeddings`，提供多文本两两余弦相似度矩阵、带标准答案标注的 Top-K 语义检索评测（Hit@K、Precision@K、Recall@K、MRR、nDCG@K），以及重复批量请求性能测试（平均/最快/最慢延迟、文本吞吐量）。模型 ID 规则仅用于初步筛选入口，不代表模型能力已被真实验证。
 - 对话鉴权：支持在对话窗口临时填写 API Key，仅随当前请求发送，不写入服务端存储。
 - 响应兼容：优先解析流式响应，同时兼容返回普通 JSON 的聊天接口；展示连接、鉴权、模型及超时错误。
@@ -76,11 +76,11 @@ python -m uvicorn main:app --host 0.0.0.0 --port 8000
 - `GET /api/assets`：获取持久化模型资产列表。
 - `DELETE /api/assets/{asset_id}`：删除指定模型资产；删除后再次扫描对应 IP 和端口时会重新探测并可重新收录。
 - `POST /api/chat/stream`：向模型资产发起聊天请求，返回 SSE 流。请求字段包括 `asset_id`、`model`、`messages` 和可选的 `api_key`。接口会校验模型 ID 必须属于指定资产。
-- `POST /api/tts/generate`：预设音色或 VoiceDesign 非流式生成。
-- `POST /api/tts/voices`：以 multipart 上传参考音频、参考文本和名称，创建可复用的声音档案（最大 15 MB）。
-- `GET /api/tts/voices?asset_id=...&model=...`、`DELETE /api/tts/voices/{profile_id}`：列出或删除声音档案。
-- `POST /api/tts/clone`：使用已保存的参考音频与转写文本进行声音克隆。
-- `POST /api/tts/stream`：SSE 流式 PCM 输出，支持预设音色、VoiceDesign 和参考音色克隆；前端通过 Web Audio API 增量播放。
+- `POST /api/tts/generate`：使用 Qwen3-TTS CustomVoice 的预设音色进行非流式语音生成。
+- `GET /api/tts/favorites?asset_id=...&model=...`：列出指定模型资产下收藏的预设音色。
+- `POST /api/tts/favorites`：收藏预设音色，字段包括 `asset_id`、`model`、`voice` 和可选的 `name`。
+- `DELETE /api/tts/favorites/{favorite_id}`：取消收藏预设音色。
+- `POST /api/tts/stream`：尝试 SSE 流式 PCM 输出，仅使用 CustomVoice 预设音色；要求上游服务实际支持 SSE 流式 TTS，前端通过 Web Audio API 增量播放。
 - `POST /api/embedding/test`：基础向量化接口，返回向量维度、耗时、向量预览和可用的 Token 用量；兼容旧版工作台调用。
 - `POST /api/embedding/evaluate`：Embedding 评测接口。`mode` 支持 `similarity`、`retrieval`、`performance`：相似度模式传入 `texts`；检索模式传入 `query`、`candidates`、从 0 开始的 `relevant_indices` 和 `top_k`；性能模式传入 `texts` 和 `repeats`。所有模式均需提供 `asset_id`、`model`，可选 `api_key`。
 
