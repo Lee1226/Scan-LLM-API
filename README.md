@@ -80,7 +80,8 @@ python -m uvicorn main:app --host 0.0.0.0 --port 8000
 - `POST /api/tts/voices`：以 multipart 上传参考音频、参考文本和名称，创建可复用的声音档案（最大 15 MB）。
 - `GET /api/tts/voices?asset_id=...&model=...`、`DELETE /api/tts/voices/{profile_id}`：列出或删除声音档案。
 - `POST /api/tts/clone`：使用已保存的参考音频与转写文本进行声音克隆。
-- `POST /api/tts/stream`：SSE 流式 PCM 输出，支持预设音色、VoiceDesign 和参考音色克隆；前端通过 Web Audio API 增量播放。- `POST /api/embedding/test`：基础向量化接口，返回向量维度、耗时、向量预览和可用的 Token 用量；兼容旧版工作台调用。
+- `POST /api/tts/stream`：SSE 流式 PCM 输出，支持预设音色、VoiceDesign 和参考音色克隆；前端通过 Web Audio API 增量播放。
+- `POST /api/embedding/test`：基础向量化接口，返回向量维度、耗时、向量预览和可用的 Token 用量；兼容旧版工作台调用。
 - `POST /api/embedding/evaluate`：Embedding 评测接口。`mode` 支持 `similarity`、`retrieval`、`performance`：相似度模式传入 `texts`；检索模式传入 `query`、`candidates`、从 0 开始的 `relevant_indices` 和 `top_k`；性能模式传入 `texts` 和 `repeats`。所有模式均需提供 `asset_id`、`model`，可选 `api_key`。
 
 模型资产数据库默认位于项目目录下的 `data/scan_llm_api.sqlite3`。
