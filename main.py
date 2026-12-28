@@ -1104,7 +1104,7 @@ function renderResults(rows){
  window.currentRows=rows;
 }
 function toggleDetail(i){const el=$('detail'+i);el.style.display=el.style.display==='none'?'block':'none'}
-let chatTarget=null,chatMessages=[];
+let chatTarget=null,chatMessages=[],chatAbortController=null,chatGenerating=false;
 function isEmbeddingModel(model){return /embedding|embed(?:ding)?(?:[-_.]|$)|(^|[/_-])bge([/_-]|$)|(^|[/_-])gte([/_-]|$)|(^|[/_-])e5([/_-]|$)|jina[-_/].*embed|nomic[-_/].*embed|voyage.*embed/i.test(String(model||''))}
 function isRerankerModel(model){return /rerank|re-rank/i.test(String(model||''))}
 function openEmbeddingTest(assetId){const asset=(window.modelAssets||[]).find(x=>x.id===assetId);if(!asset)return;switchView('embedding');$('embeddingAsset').value=String(assetId);refreshEmbeddingModels();$('embeddingApiKey').value='';$('embeddingResult').style.display='none';$('embeddingError').style.display='none'}
@@ -1200,17 +1200,18 @@ async function deleteAsset(id){
  if(!confirm('确定从模型资产库删除该接口吗？'))return;
  try{const r=await fetch('/api/assets/'+id,{method:'DELETE'}),d=await r.json();if(!r.ok)throw new Error(d.detail||'删除失败');loadAssets()}catch(e){alert(e.message)}
 }
-function closeChat(){$('chatMask').style.display='none'}
+function closeChat(){if(chatAbortController)chatAbortController.abort();$('chatMask').style.display='none'}
 function addChatBubble(role,content){const box=document.createElement('div');box.className='chat-msg '+role;box.textContent=content;$('chatMessages').appendChild(box);$('chatMessages').scrollTop=$('chatMessages').scrollHeight;return box}
 function parseChatFrame(frame,assistantBubble){const line=frame.split(/\r?\n/).find(x=>x.startsWith('data:'));if(!line)return;try{const event=JSON.parse(line.slice(5).trim());if(event.type==='delta'){assistantBubble.textContent+=event.content;$('chatMessages').scrollTop=$('chatMessages').scrollHeight}else if(event.type==='error'){assistantBubble.className='chat-msg error';assistantBubble.textContent=event.message;throw new Error(event.message)}}catch(e){if(e instanceof SyntaxError)return;throw e}}
+function stopChat(){if(chatAbortController)chatAbortController.abort()}
 async function sendChat(){
- const input=$('chatInput'),content=input.value.trim();if(!content||!chatTarget)return;
- const send=$('chatSend');send.disabled=true;input.disabled=true;
+ const input=$('chatInput'),content=input.value.trim();if(!content||!chatTarget||chatGenerating)return;
+ const send=$('chatSend');chatGenerating=true;send.disabled=false;send.textContent='停止';send.onclick=stopChat;input.disabled=true;chatAbortController=new AbortController();
  if(!$('chatMessages').querySelector('.chat-msg'))$('chatMessages').innerHTML='';
  chatMessages.push({role:'user',content});addChatBubble('user',content);input.value='';
  const assistantBubble=addChatBubble('assistant','');chatMessages.push({role:'assistant',content:''});
  try{
-  const response=await fetch('/api/chat/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...chatTarget,model:$('chatModel').value,api_key:$('chatApiKey').value||null,messages:chatMessages.slice(0,-1)})});
+  const response=await fetch('/api/chat/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...chatTarget,model:$('chatModel').value,api_key:$('chatApiKey').value||null,messages:chatMessages.slice(0,-1)}),signal:chatAbortController.signal});
   if(!response.ok){let detail='请求失败：HTTP '+response.status;try{const data=await response.json();detail=data.detail||detail}catch(e){}throw new Error(detail)}
   if(!response.body)throw new Error('浏览器不支持流式响应');
   const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='',answer='';
@@ -1218,8 +1219,8 @@ async function sendChat(){
   if(buffer.trim())parseChatFrame(buffer,assistantBubble);
   if(!assistantBubble.textContent)assistantBubble.textContent='（模型未返回文本内容）';
   chatMessages[chatMessages.length-1].content=assistantBubble.textContent;
- }catch(e){assistantBubble.className='chat-msg error';assistantBubble.textContent=e.message;chatMessages.pop();chatMessages.pop()}
- finally{send.disabled=false;input.disabled=false;input.focus()}
+ }catch(e){if(e.name==='AbortError'){const partial=assistantBubble.textContent;assistantBubble.className='chat-msg assistant';assistantBubble.textContent=partial?partial+'（已停止生成）':'（已停止生成）';chatMessages[chatMessages.length-1].content=partial||'（已停止生成）'}else{assistantBubble.className='chat-msg error';assistantBubble.textContent=e.message;chatMessages.pop();chatMessages.pop()}}
+ finally{chatGenerating=false;chatAbortController=null;send.disabled=false;send.textContent='发送';send.onclick=sendChat;input.disabled=false;input.focus()}
 }
 $('chatInput').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();sendChat()}});
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
