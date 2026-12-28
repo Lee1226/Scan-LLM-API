@@ -140,7 +140,6 @@ def init_database() -> None:
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_model_assets_host_port ON model_assets(host, port)")
         conn.execute("""
-        conn.execute("""
             CREATE TABLE IF NOT EXISTS tts_voice_favorites (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 asset_id INTEGER NOT NULL,
