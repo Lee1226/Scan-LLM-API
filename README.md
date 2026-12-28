@@ -13,6 +13,7 @@
 - 模型资产库：扫描发现的模型 API 自动保存到本地 SQLite，独立页面集中查看、删除和在线对话，服务重启后资产仍然保留。
 - 重复扫描跳过：扫描开始时读取已有模型资产；再次遇到相同 IP 和端口时跳过 TCP 探测及模型接口识别，直接复用已保存的接口和模型信息，不重复入库。
 - 在线模型对话：从模型资产库选择模型发起文本问答，支持多轮上下文、SSE 流式输出和模型切换。
+- TTS 模型语音评测：通过 OpenAI-compatible `/v1/audio/speech` 生成语音，支持 9 种预设音色、格式选择、语速调节、试听与下载；新增自定义音色设计模式，可提交自然语言 `instructions` 和 `language` 参数，但是否生效取决于上游部署是否支持 VoiceDesign/指令控制。参考音频克隆与真正的实时流式输出尚需按上游服务协议适配，不会仅凭模型名称假定可用。
 - Embedding 模型评测：在独立工作台调用 `/v1/embeddings`，提供多文本两两余弦相似度矩阵、带标准答案标注的 Top-K 语义检索评测（Hit@K、Precision@K、Recall@K、MRR、nDCG@K），以及重复批量请求性能测试（平均/最快/最慢延迟、文本吞吐量）。模型 ID 规则仅用于初步筛选入口，不代表模型能力已被真实验证。
 - 对话鉴权：支持在对话窗口临时填写 API Key，仅随当前请求发送，不写入服务端存储。
 - 响应兼容：优先解析流式响应，同时兼容返回普通 JSON 的聊天接口；展示连接、鉴权、模型及超时错误。
@@ -75,6 +76,7 @@ python -m uvicorn main:app --host 0.0.0.0 --port 8000
 - `GET /api/assets`：获取持久化模型资产列表。
 - `DELETE /api/assets/{asset_id}`：删除指定模型资产；删除后再次扫描对应 IP 和端口时会重新探测并可重新收录。
 - `POST /api/chat/stream`：向模型资产发起聊天请求，返回 SSE 流。请求字段包括 `asset_id`、`model`、`messages` 和可选的 `api_key`。接口会校验模型 ID 必须属于指定资产。
+- `POST /api/tts/generate`：调用 TTS 资产的 `/v1/audio/speech`；请求字段包括 `asset_id`、`model`、`input`、`mode`（`preset`/`design`）、`voice`、`language`、`instructions`、`response_format`、`speed` 和可选 `api_key`。`design` 模式需要上游服务支持 `instructions` 扩展字段。
 - `POST /api/embedding/test`：基础向量化接口，返回向量维度、耗时、向量预览和可用的 Token 用量；兼容旧版工作台调用。
 - `POST /api/embedding/evaluate`：Embedding 评测接口。`mode` 支持 `similarity`、`retrieval`、`performance`：相似度模式传入 `texts`；检索模式传入 `query`、`candidates`、从 0 开始的 `relevant_indices` 和 `top_k`；性能模式传入 `texts` 和 `repeats`。所有模式均需提供 `asset_id`、`model`，可选 `api_key`。
 
